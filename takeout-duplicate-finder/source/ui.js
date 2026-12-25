@@ -1,0 +1,252 @@
+const $ = s => document.querySelector(s);
+function h(tag, props = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) k in e && k !== 'list' ? e[k] = v : e.setAttribute(k, v);
+  e.append(...kids.flat().filter(k => k !== null && k !== undefined && k !== false)); return e;
+}
+const fmt = b => b >= 1e9 ? (b / 1e9).toFixed(2) + ' GB' : b >= 1e6 ? (b / 1e6).toFixed(1) + ' MB' : Math.max(1, Math.round(b / 1e3)) + ' KB';
+const plural = (n, w) => n.toLocaleString() + ' ' + w + (n === 1 ? '' : 's');
+const show = id => { for (const s of ['start', 'scan', 'review']) $('#' + s).hidden = s !== id; scrollTo(0, 0); };
+const store = { get(k) { try { return JSON.parse(localStorage.getItem('takeout-dupes:' + k)) || {}; } catch { return {}; } },
+  set(k, v) { try { localStorage.setItem('takeout-dupes:' + k, JSON.stringify(v)); } catch {} } };
+
+// ---------- Workers and cache ----------
+let pool;
+function startPool() {
+  const url = URL.createObjectURL(new Blob([$('#heif-src').textContent, '\n', $('#worker-src').textContent], { type: 'text/javascript' }));
+  const n = Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 4) - 1)), idle = [], queue = [], wait = new Map();
+  let seq = 0;
+  const pump = () => { while (idle.length && queue.length) { const w = idle.pop(), j = queue.shift(); wait.set(j.msg.id, { ...j, w }); w.postMessage(j.msg); } };
+  const spawn = () => {
+    const w = new Worker(url);
+    w.onmessage = ({ data }) => { const j = wait.get(data.id); wait.delete(data.id); idle.push(w); 'ok' in data ? j.ok(data.ok) : j.no(new Error(data.err)); pump(); };
+    w.onerror = e => { e.preventDefault(); for (const [id, j] of wait) if (j.w === w) { wait.delete(id); j.no(new Error('worker stopped')); } w.terminate(); spawn(); pump(); };
+    idle.push(w);
+  };
+  for (let i = 0; i < n; i++) spawn();
+  return { size: n, clear() { queue.length = 0; }, run: (op, src, max) => new Promise((ok, no) => { queue.push({ msg: { id: ++seq, op, src, max }, ok, no }); pump(); }) };
+}
+const cache = (() => {
+  const db = new Promise(r => { try { const q = indexedDB.open('takeout-dupes', 1); q.onupgradeneeded = () => q.result.createObjectStore('r'); q.onsuccess = () => r(q.result); q.onerror = () => r(null); } catch { r(null); } });
+  const req = async (mode, f) => { const d = await db; if (!d) return; return new Promise(r => { try { const q = f(d.transaction('r', mode).objectStore('r')); q.onsuccess = () => r(q.result); q.onerror = () => r(); } catch { r(); } }); };
+  return { get: k => req('readonly', s => s.get(k)), put: (k, v) => req('readwrite', s => s.put(v, k)) };
+})();
+async function cached(op, e) {
+  const k = [op, 1, e.id, e.size, e.stamp].join('|'), hit = await cache.get(k);
+  if (hit) return hit;
+  const v = await pool.run(op, e.src); cache.put(k, v); return v;
+}
+
+// ---------- Scan ----------
+let cancelled = false, G, C, notes, done = store.get('done');
+class Cancel extends Error {}
+async function each(list, width, label, weight, fn) {
+  const total = list.reduce((s, x) => s + weight(x), 0) || 1, t0 = Date.now();
+  let i = 0, did = 0, n = 0;
+  const paint = () => {
+    const f = did / total, left = (Date.now() - t0) / f * (1 - f) / 1000;
+    $('#stage').textContent = label; $('#bar').value = f;
+    $('#detail').textContent = `${n.toLocaleString()} of ${list.length.toLocaleString()}` + (f > .02 && left > 20 ? `, about ${left > 90 ? Math.round(left / 60) + ' minutes' : Math.round(left) + ' seconds'} left` : '');
+  };
+  paint(); const timer = setInterval(paint, 250);
+  try { await Promise.all(Array.from({ length: width }, async () => { while (i < list.length) { if (cancelled) throw new Cancel(); const x = list[i++]; await fn(x); did += weight(x); n++; } })); }
+  finally { clearInterval(timer); }
+}
+async function scan(files) { // [{path, file}]
+  if (!files.length) return;
+  $('#error').hidden = true; cancelled = false; show('scan');
+  try {
+    if (!globalThis.crypto?.subtle || !globalThis.OffscreenCanvas || !globalThis.DecompressionStream) throw new Error('This browser is missing something the scan needs. Open this page in an up-to-date Chrome or Edge.');
+    pool ||= startPool(); notes = [];
+    const raw = [], zips = [];
+    for (const f of files) {
+      if (/\.zip$/i.test(f.path) && !/(^|\/)takeout\//i.test(f.path) && (files.length === 1 || !f.path.includes('/') || /(^|\/)takeout[^/]*\.zip$/i.test(f.path))) zips.push(f);
+      else if (/^takeout.*\.(tgz|tar\.gz)$/i.test(f.file.name)) throw new Error('This export is in .tgz format. Export again from Takeout and pick .zip, or unpack it and choose the folder.');
+      else raw.push({ path: f.path, size: f.file.size, stamp: 'm' + f.file.lastModified, src: { file: f.file } });
+    }
+    await each(zips, 2, 'Opening ZIP files', () => 1, async z => {
+      try { for (const e of await readZip(z.file)) raw.push(e); } catch (e) { throw e instanceof Cancel ? e : new Error(z.file.name + ': ' + e.message); }
+    });
+    const parts = new Map();
+    for (const z of zips) { const m = z.file.name.match(/^(takeout-.+)-(\d{3})\b.*\.zip$/i); if (m) parts.set(m[1], [...(parts.get(m[1]) || []), +m[2]]); }
+    for (const p of parts.values()) { const miss = []; for (let i = 1; i < Math.max(...p); i++) if (!p.includes(i)) miss.push(i); if (miss.length) notes.push(`Part ${miss.join(', ')} of this export was not included, so duplicates in it are not shown.`); }
+
+    const { entries, skipped, repeats } = classify(raw);
+    const jsons = entries.filter(e => e.service === 'photos' && /\.json$/i.test(e.name) && e.size < 2e6), meta = new Map();
+    await each(jsons, 8, 'Reading photo details', () => 1, async j => { try { meta.set(j.id, JSON.parse(await (await toBlob(j.src)).text())); } catch {} });
+    let { items, flags } = buildItems(entries, meta);
+    if (!items.length) throw new Error('No photos or Drive files found here. Choose the ZIP files you downloaded from Takeout, or the unpacked “Takeout” folder.');
+
+    const sizes = new Map();
+    for (const i of items) { const k = i.entry.size; sizes.has(k) ? sizes.get(k).push(i) : sizes.set(k, [i]); }
+    const need = [];
+    for (const g of sizes.values()) {
+      if (g.length < 2) continue;
+      if (!g.every(i => i.entry.stamp[0] === 'c')) { need.push(...g); continue; }
+      const crc = new Map(); g.forEach(i => crc.set(i.entry.stamp, [...(crc.get(i.entry.stamp) || []), i]));
+      for (const c of crc.values()) if (c.length > 1) need.push(...c);
+    }
+    let unread = 0;
+    await each(need, pool.size, 'Comparing files', i => i.entry.size + 1e5, async i => { try { i.hash = await cached('hash', i.entry); } catch { unread++; } });
+    items = mergeAlbumCopies(items);
+
+    const reps = new Map(), looks = [];
+    for (const i of items) if (i.kind === 'image' && !NODECODE.test(i.name)) { const k = i.hash || i.id; reps.has(k) ? reps.get(k).push(i) : (reps.set(k, [i]), looks.push(k)); }
+    let undecoded = 0;
+    await each(looks, pool.size, 'Looking at each photo', () => 1, async k => { const g = reps.get(k); try { const fp = await cached('fp', g[0].entry); g.forEach(i => i.fp = fp); } catch { undecoded += g.length; } });
+    undecoded += items.filter(i => i.kind === 'image' && NODECODE.test(i.name)).length;
+
+    $('#stage').textContent = 'Matching similar photos'; $('#detail').textContent = ''; $('#bar').removeAttribute('value'); await tick();
+    const exact = exactGroups(items), extra = new Set(exact.flatMap(g => g.slice(1).map(i => i.id)));
+    const uniq = items.filter(i => !extra.has(i.id));
+    const same = await samePictureGroups(uniq);
+    if (cancelled) throw new Cancel();
+    const low = new Set(same.flatMap(g => g.slice(1).map(i => i.id)));
+    const similar = await similarGroups(uniq.filter(i => !low.has(i.id)));
+    const versions = versionGroups(uniq);
+    const waste = g => g.slice(1).reduce((s, i) => s + i.size, 0);
+    G = { exact, same, similar, versions }; for (const k in G) G[k].sort((a, b) => waste(b) - waste(a));
+    C = new Choices(G);
+    const saved = store.get('marks');
+    for (const g of exact) for (const i of g.slice(1)) if (saved[i.id] !== 0) C.set([i], true);
+    for (const k in G) for (const g of G[k]) for (const i of g) if (saved[i.id] === 1) C.set([i], true);
+
+    const nPh = items.filter(i => i.service === 'photos').length, nDr = items.length - nPh;
+    $('#scanned').textContent = `Checked ${nPh.toLocaleString()} photos and videos and ${plural(nDr, 'other file')}.`;
+    if (flags.trashed) notes.push(`${plural(flags.trashed, 'item')} in the Google Photos trash left out. Trash still uses storage until you empty it.`);
+    if (flags.shared) notes.push(`${plural(flags.shared, 'item')} shared by other people left out, because they don’t use your storage.`);
+    if (repeats) notes.push(`${plural(repeats, 'file')} appeared in more than one export. Each was counted once.`);
+    if (undecoded) notes.push(`${plural(undecoded, 'picture')} couldn’t be displayed (RAW, TIFF or damaged). Only identical copies of those are found.`);
+    if (unread) notes.push(`${plural(unread, 'file')} couldn’t be read and were not compared.`);
+    if (skipped.size) notes.push(`Not checked: ${[...skipped.keys()].join(', ')}.`);
+    $('#notes').replaceChildren(...notes.map(n => h('li', {}, n)));
+    tab = Object.keys(G).find(k => G[k].length) || 'exact'; page = 1; show('review'); render();
+  } catch (e) {
+    pool?.clear(); show('start');
+    if (!(e instanceof Cancel)) { $('#error').textContent = e.message; $('#error').hidden = false; console.error(e); }
+  }
+}
+
+// ---------- Review ----------
+let tab = 'exact', page = 1;
+const PAGE = 25;
+const TABS = {
+  exact: ['Identical', 'The contents match exactly, so deleting the extra copies loses nothing. The extras are already marked for you.'],
+  same: ['Same photo, other version', 'The same picture saved again, usually resized or resent by WhatsApp. The best-quality one comes first. Nothing is marked until you choose. With screenshots and scanned pages, look closely: a small difference in the text can be missed.'],
+  similar: ['Similar shots', 'Different photos that look alike and were taken within two minutes of each other. Look closely before you choose.'],
+  versions: ['File versions', 'Files with names like “Report” and “Report (1)” but different contents. They may hold different work, so open them before deleting.'],
+};
+const thumbs = new Map();
+const watcher = new IntersectionObserver(es => { for (const e of es) if (e.isIntersecting) { watcher.unobserve(e.target); e.target.load(); } }, { rootMargin: '300px' });
+function picture(i) {
+  const box = h('button', { className: 'pic', type: 'button', title: 'Look closer' });
+  box.setAttribute('aria-label', 'Look closer at ' + i.name);
+  box.onclick = () => preview(i);
+  if (i.kind !== 'image' || !i.fp) { box.append(h('span', { className: 'ext' }, extOf(i.name).slice(1).toUpperCase() || 'FILE')); return box; }
+  box.load = async () => {
+    const k = i.hash || i.id;
+    if (!thumbs.has(k)) thumbs.set(k, pool.run('thumb', i.entry.src, 420).then(b => URL.createObjectURL(b)));
+    try { box.append(h('img', { src: await thumbs.get(k), alt: '' })); } catch { box.append(h('span', { className: 'ext' }, 'No preview')); }
+  };
+  watcher.observe(box); return box;
+}
+async function preview(i) {
+  const d = $('#viewer'), body = $('#viewer-body'); body.replaceChildren('Opening…'); $('#viewer-name').textContent = i.id; d.showModal();
+  let url;
+  try {
+    if (i.kind === 'image') { const b = await pool.run('thumb', i.entry.src, 2400); url = URL.createObjectURL(b); body.replaceChildren(h('img', { src: url, alt: i.name })); }
+    else {
+      const type = { '.pdf': 'application/pdf', '.txt': 'text/plain' }[extOf(i.name).toLowerCase()] || (i.kind === 'video' ? 'video/mp4' : '');
+      const b = await toBlob(i.entry.src, type); url = URL.createObjectURL(b);
+      body.replaceChildren(i.kind === 'video' ? h('video', { src: url, controls: true }) : h('a', { href: url, download: i.name, className: 'btn' }, 'Save this copy to open it'));
+    }
+  } catch { body.replaceChildren('This file can’t be previewed here.'); }
+  d.addEventListener('close', () => { body.replaceChildren(); if (url) setTimeout(() => URL.revokeObjectURL(url), 5000); }, { once: true });
+}
+const where = i => (i.service === 'photos' ? 'Google Photos' : i.service === 'drive' ? 'Drive' : 'Folder') + (i.service === 'photos' ? (i.albums.length ? ', album ' + i.albums.join(', ') : i.folder && !YEAR_DIR.test(i.folder) && !PHOTOS_DIR.test(i.folder) ? ', album ' + i.folder : '') : ': ' + (i.dir.split('/').slice(i.service === 'drive' ? 1 : 0).join(' / ') || (i.service === 'drive' ? 'My Drive' : 'top level')));
+const facts = i => [fmt(i.size), i.fp && `${i.fp.w} × ${i.fp.h_}`, i.taken && new Date(i.taken * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: tab === 'similar' ? 'medium' : 'short' })].filter(Boolean).join(' · ');
+function card(i, k, redraw) {
+  const set = k === 'exact' ? [i] : C.classOf(i), gone = set.every(c => C.marks.has(c.id));
+  const b = h('button', { type: 'button', className: 'mark' }, gone ? 'Delete' : 'Keep'); b.setAttribute('aria-pressed', gone); b.setAttribute('aria-label', (gone ? 'Marked for deletion: ' : 'Keeping: ') + i.name);
+  b.onclick = () => { if (!C.set(set, !gone)) return toast('At least one has to stay. Mark another one to keep first.'); remember(set); redraw(); };
+  const tags = [i.edited && 'has edits', i.fav && 'favourite', i.motion && 'with Live video', k !== 'exact' && set.length > 1 && `${set.length} identical copies`].filter(Boolean);
+  return h('li', { className: 'item' + (gone ? ' gone' : '') }, picture(i), h('div', { className: 'meta' }, h('strong', { title: i.id }, i.name), h('span', {}, facts(i)), h('span', {}, where(i)), tags.length ? h('span', { className: 'tags' }, tags.join(', ')) : null), b);
+}
+function remember(items) { const m = store.get('marks'); for (const i of items) m[i.id] = C.marks.has(i.id) ? 1 : 0; store.set('marks', m); }
+function groupEl(g, k) {
+  const ul = h('ul', { className: 'group' });
+  const draw = () => { ul.replaceChildren(...g.map(i => card(i, k, () => { draw(); totals(); }))); };
+  draw(); return ul;
+}
+const marked = () => { const m = new Map(); for (const k in G) for (const g of G[k]) for (const i of g) if (C.marks.has(i.id)) m.set(i.id, i); return [...m.values()]; };
+function totals() {
+  const m = marked(); $('#sum').textContent = m.length ? `${plural(m.length, 'item')} marked, about ${fmt(m.reduce((s, i) => s + i.size, 0))}` : 'Nothing marked yet';
+  $('#golist').disabled = !m.length;
+}
+function render() {
+  watcher.disconnect();
+  $('#tabs').replaceChildren(...Object.entries(TABS).map(([k, [t]]) => { const b = h('button', { type: 'button' }, t, h('span', {}, G[k].length.toLocaleString())); b.setAttribute('aria-pressed', tab === k); b.onclick = () => { tab = k; page = 1; render(); }; return b; }),
+    (() => { const b = h('button', { type: 'button', className: 'final' }, 'Clean-up list'); b.setAttribute('aria-pressed', tab === 'list'); b.onclick = () => { tab = 'list'; render(); }; return b; })());
+  totals(); $('#golist').hidden = tab === 'list';
+  const out = $('#out');
+  if (tab === 'list') return out.replaceChildren(...listView());
+  const gs = G[tab], [, blurb] = TABS[tab];
+  if (!gs.length) return out.replaceChildren(h('p', { className: 'blurb' }, 'None found.'));
+  const bulk = h('div', { className: 'bulk' }), act = (label, on) => { const b = h('button', { type: 'button', className: 'btn quiet' }, label); b.onclick = () => {
+    for (const g of gs) for (const i of on ? g.slice(1) : g) { const s = tab === 'exact' ? [i] : C.classOf(i); C.set(s, on); }
+    remember(gs.flat().flatMap(i => tab === 'exact' ? [i] : C.classOf(i))); render(); }; bulk.append(b); };
+  if (tab === 'exact' || tab === 'same') act(tab === 'same' ? 'Keep the best of each, mark the rest' : 'Mark all extra copies', true);
+  act('Clear marks here', false);
+  const more = gs.length > page * PAGE ? h('button', { type: 'button', className: 'btn', onclick: () => { page++; const y = scrollY; render(); scrollTo(0, y); } }, `Show more (${(gs.length - page * PAGE).toLocaleString()} left)`) : null;
+  out.replaceChildren(h('p', { className: 'blurb' }, blurb), bulk, ...gs.slice(0, page * PAGE).map(g => groupEl(g, tab)), ...(more ? [more] : []));
+}
+
+// ---------- Clean-up list ----------
+const link = i => i.service === 'photos' ? i.url || 'https://photos.google.com/search/' + encodeURIComponent(i.title) : i.service === 'drive' ? 'https://drive.google.com/drive/search?q=' + encodeURIComponent(`title:"${baseName(i.name).replace(/"/g, '')}"`) : '';
+const kept = i => { const t = C.cls.get(i.id)?.find(c => !C.marks.has(c.id)); if (t) return t; for (const g of C.of.get(i.id) || []) for (const m of g) { const a = C.classOf(m).find(c => !C.marks.has(c.id)); if (a) return a; } };
+function listView() {
+  const m = marked(), out = [];
+  if (!m.length) return [h('p', { className: 'blurb' }, 'Nothing is marked yet. Mark items in the other tabs and they will appear here.')];
+  const csv = h('button', { type: 'button', className: 'btn', onclick: () => {
+    const q = v => { v = String(v ?? ''); if (/^[=+\-@\t\r]/.test(v)) v = "'" + v; return '"' + v.replace(/"/g, '""') + '"'; };
+    const rows = [['Delete', 'Where', 'Size (bytes)', 'Link', 'Kept instead'], ...m.map(i => [i.name, where(i), i.size, link(i), kept(i)?.id])];
+    save('clean-up-list.csv', '\ufeff' + rows.map(r => r.map(q).join(',')).join('\r\n'), 'text/csv'); } }, 'Save as spreadsheet (CSV)');
+  out.push(h('p', { className: 'blurb' }, 'Open each link, check it is the right one, and delete it in Google. Then tick it here. Your ticks are remembered on this computer. This page never deletes anything itself.'), h('div', { className: 'bulk' }, csv));
+  const sec = (title, note, list) => {
+    if (!list.length) return;
+    list.sort((a, b) => b.size - a.size);
+    out.push(h('h2', {}, title), h('p', { className: 'blurb' }, note));
+    const ul = h('ul', { className: 'todo' });
+    let shown = 0;
+    const add = () => { const next = list.slice(shown, shown += 100); ul.append(...next.map(i => {
+      const c = h('input', { type: 'checkbox', checked: !!done[i.id] }), k = kept(i), u = link(i);
+      c.setAttribute('aria-label', 'Deleted ' + i.name); c.onchange = () => { if (c.checked) done[i.id] = 1; else delete done[i.id]; store.set('done', done); };
+      return h('li', {}, c, picture(i), h('div', { className: 'meta' }, h('strong', { title: i.id }, i.name), h('span', {}, fmt(i.size) + ' · ' + where(i)), k ? h('span', {}, 'Keeping ' + k.name + ' (' + where(k) + ')') : null),
+        u ? h('a', { href: u, target: '_blank', rel: 'noreferrer', className: 'btn' }, i.service === 'photos' ? (i.url ? 'Open photo' : 'Search in Photos') : 'Find in Drive') : null); }));
+      more.hidden = shown >= list.length; };
+    const more = h('button', { type: 'button', className: 'btn', onclick: () => add() }, 'Show more'); add(); out.push(ul, more);
+  };
+  sec('Google Photos', 'Deleting a photo here also removes it from phones that sync with this account. Deleted photos stay in the trash and use storage until you empty it.', m.filter(i => i.service === 'photos'));
+  sec('Google Drive', 'The link searches Drive for the name, so you may see every copy. Check the folder before you delete, then empty the Drive trash.', m.filter(i => i.service === 'drive'));
+  sec('Other files', 'These came from a folder outside Takeout. Find them there by name.', m.filter(i => i.service === 'files'));
+  return out;
+}
+function save(name, text, type) { const u = URL.createObjectURL(new Blob([text], { type })), a = h('a', { href: u, download: name }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 1e4); }
+let toastT; function toast(t) { const e = $('#toast'); e.textContent = t; e.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => e.hidden = true, 4000); }
+
+// ---------- Wiring ----------
+const fromInput = el => { const l = [...el.files].map(f => ({ path: f.webkitRelativePath || f.name, file: f })); el.value = ''; scan(l); };
+$('#zips').onchange = e => fromInput(e.target); $('#dir').onchange = e => fromInput(e.target);
+$('#pickzip').onclick = () => $('#zips').click(); $('#pickdir').onclick = () => $('#dir').click();
+$('#cancel').onclick = () => { cancelled = true; };
+$('#again').onclick = () => show('start'); $('#golist').onclick = () => { tab = 'list'; render(); scrollTo(0, 0); };
+$('#viewer-close').onclick = () => $('#viewer').close();
+addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('over'); });
+addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('over'); });
+addEventListener('drop', async e => {
+  e.preventDefault(); document.body.classList.remove('over'); if ($('#start').hidden) return;
+  // Chrome can't walk dropped folders on a page opened from disk, so only plain files are read here.
+  const items = [...e.dataTransfer.items].filter(i => i.kind === 'file'), folder = items.some(i => i.webkitGetAsEntry?.()?.isDirectory);
+  if (folder) { $('#error').textContent = 'Folders can’t be dropped here. Use the “Choose a folder” button instead.'; $('#error').hidden = false; return; }
+  scan(items.map(i => i.getAsFile()).filter(Boolean).map(f => ({ path: f.name, file: f })));
+});

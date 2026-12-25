@@ -1,0 +1,360 @@
+// Pure logic: ZIP index, Takeout layout, grouping. No DOM, so it can be tested on its own.
+const IMG = /\.(jpe?g|png|gif|webp|bmp|heic|heif|avif|tiff?|dng|cr2|cr3|nef|arw|orf|rw2|raf)$/i;
+const VID = /\.(mp4|mov|m4v|avi|3gp|mkv|webm|mpe?g|wmv|mts|m2ts|mp|mv)$/i;
+const NODECODE = /\.(tiff?|dng|cr2|cr3|nef|arw|orf|rw2|raf)$/i;
+const EDITED = ['edited', 'effects', 'smile', 'mix', 'editat', 'editada', 'ha editado', 'editado', 'editada', 'modifié', 'bearbeitet',
+  'modificato', 'bewerkt', 'edytowane', 'muokattu', '編集済み', 'измененный', 'düzenlendi', '已修改', '已編輯'];
+const PHOTOS_DIR = /^google (photos?|fotos?|kuvat|フォト|фото|fotoğraflar|相册|相簿)$/i;
+const DRIVE_DIR = /^(google )?drive$/i;
+const YEAR_DIR = /^(photos from|fotos de|fotos del|fotos des de|fotos von|fotos aus|foto del|foto dal|photos de|photos du|foto's uit|zdjęcia z) (18|19|20)\d\d$/i;
+const TRASH_DIR = /^(trash|bin|paperera|papelera|corbeille|papierkorb|cestino|prullenbak|lixeira|lixo)$/i;
+const clean = s => s.normalize('NFC').replace(/[\s\u00a0\u202f]+/g, ' ').trim();
+const extOf = n => { const i = n.lastIndexOf('.'); return i > 0 ? n.slice(i) : ''; };
+const stemOf = n => { const e = extOf(n); return e ? n.slice(0, -e.length) : n; };
+
+// ---------- ZIP ----------
+async function bytes(blob, from, to) { return new DataView(await blob.slice(from, to).arrayBuffer()); }
+async function readZip(file) {
+  const tailStart = Math.max(0, file.size - 65557);
+  const t = await bytes(file, tailStart, file.size);
+  let e = t.byteLength - 22;
+  while (e >= 0 && t.getUint32(e, true) !== 0x06054b50) e--;
+  if (e < 0) throw new Error('This ZIP is incomplete or damaged. Download it again from Takeout.');
+  let count = t.getUint16(e + 10, true), size = t.getUint32(e + 12, true), off = t.getUint32(e + 16, true);
+  if (count === 0xffff || size === 0xffffffff || off === 0xffffffff) {
+    const loc = await bytes(file, tailStart + e - 20, tailStart + e);
+    if (loc.byteLength === 20 && loc.getUint32(0, true) === 0x07064b50) {
+      const p = Number(loc.getBigUint64(8, true)), z = await bytes(file, p, p + 56);
+      if (z.byteLength < 56 || z.getUint32(0, true) !== 0x06064b50) throw new Error('This ZIP is damaged. Download it again from Takeout.');
+      count = Number(z.getBigUint64(32, true)); size = Number(z.getBigUint64(40, true)); off = Number(z.getBigUint64(48, true));
+    }
+  }
+  const d = await bytes(file, off, off + size), dec = new TextDecoder(), out = [];
+  let p = 0;
+  for (let i = 0; i < count; i++) {
+    if (p + 46 > d.byteLength || d.getUint32(p, true) !== 0x02014b50) throw new Error('This ZIP is damaged. Download it again from Takeout.');
+    const flags = d.getUint16(p + 8, true), method = d.getUint16(p + 10, true), time = d.getUint32(p + 12, true), crc = d.getUint32(p + 16, true);
+    let csize = d.getUint32(p + 20, true), usize = d.getUint32(p + 24, true), lho = d.getUint32(p + 42, true);
+    const nl = d.getUint16(p + 28, true), xl = d.getUint16(p + 30, true), cl = d.getUint16(p + 32, true);
+    const path = dec.decode(new Uint8Array(d.buffer, d.byteOffset + p + 46, nl));
+    for (let x = p + 46 + nl, end = x + xl; x + 4 <= end;) {
+      const id = d.getUint16(x, true), len = d.getUint16(x + 2, true);
+      if (id === 1) {
+        let q = x + 4;
+        if (usize === 0xffffffff) { usize = Number(d.getBigUint64(q, true)); q += 8; }
+        if (csize === 0xffffffff) { csize = Number(d.getBigUint64(q, true)); q += 8; }
+        if (lho === 0xffffffff) lho = Number(d.getBigUint64(q, true));
+      }
+      x += 4 + len;
+    }
+    if (!path.endsWith('/') && !(flags & 1)) out.push({ path, size: usize, stamp: 'c' + crc, src: { file, lho, csize, method } });
+    p += 46 + nl + xl + cl;
+  }
+  return out;
+}
+// Blob of raw entry bytes, plus whether they still need inflating.
+async function rawBlob(src) {
+  if (src.lho === undefined) return { blob: src.file, deflated: false };
+  const h = await bytes(src.file, src.lho, src.lho + 30);
+  if (h.byteLength < 30 || h.getUint32(0, true) !== 0x04034b50) throw new Error('damaged ZIP entry');
+  const s = src.lho + 30 + h.getUint16(26, true) + h.getUint16(28, true);
+  if (src.method !== 0 && src.method !== 8) throw new Error('unsupported ZIP compression');
+  return { blob: src.file.slice(s, s + src.csize), deflated: src.method === 8 };
+}
+async function openStream(src) {
+  const { blob, deflated } = await rawBlob(src);
+  return deflated ? blob.stream().pipeThrough(new DecompressionStream('deflate-raw')) : blob.stream();
+}
+async function toBlob(src, type = '') {
+  const { blob, deflated } = await rawBlob(src);
+  if (!deflated) return type ? blob.slice(0, blob.size, type) : blob;
+  const b = await new Response(blob.stream().pipeThrough(new DecompressionStream('deflate-raw'))).blob();
+  return type ? b.slice(0, b.size, type) : b;
+}
+// SHA-256 over the SHA-256 of each 4 MB block, so videos never have to fit in memory.
+async function hashSrc(src) {
+  const BLOCK = 4 << 20, buf = new Uint8Array(BLOCK), sums = [];
+  let n = 0;
+  const flush = async () => { sums.push(new Uint8Array(await crypto.subtle.digest('SHA-256', buf.subarray(0, n)))); n = 0; };
+  const r = (await openStream(src)).getReader();
+  for (;;) {
+    const { done, value } = await r.read();
+    if (done) break;
+    for (let o = 0; o < value.length;) {
+      const k = Math.min(BLOCK - n, value.length - o);
+      buf.set(value.subarray(o, o + k), n); n += k; o += k;
+      if (n === BLOCK) await flush();
+    }
+  }
+  if (n || !sums.length) await flush();
+  const all = new Uint8Array(sums.length * 32);
+  sums.forEach((s, i) => all.set(s, i * 32));
+  return [...new Uint8Array(await crypto.subtle.digest('SHA-256', all))].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+// ---------- Takeout layout ----------
+// Adds service ('photos' | 'drive' | 'files' | 'skip'), dir and name to raw entries, and drops repeats of the same export path.
+function classify(raw) {
+  const seen = new Map(), out = [], skipped = new Map();
+  let repeats = 0;
+  for (const r of raw) {
+    let parts = r.path.split('/').filter(Boolean).map(clean);
+    const t = parts.findIndex(p => /^takeout$/i.test(p));
+    if (t >= 0) parts = parts.slice(t + 1);
+    if (!parts.length) continue;
+    const name = parts[parts.length - 1], dirs = parts.slice(0, -1);
+    if (/^(\.ds_store|thumbs\.db|desktop\.ini)$/i.test(name) || name.startsWith('._') || !r.size) continue;
+    const pi = dirs.findIndex(p => PHOTOS_DIR.test(p)), di = dirs.findIndex(p => DRIVE_DIR.test(p));
+    let service;
+    if (di >= 0 && (pi < 0 || di < pi)) { service = 'drive'; parts = parts.slice(di); }
+    else if (pi >= 0) { service = 'photos'; parts = parts.slice(pi); }
+    else if (dirs.some(p => YEAR_DIR.test(p))) service = 'photos';
+    else if (t >= 0) { if (dirs.length) skipped.set(dirs[0], (skipped.get(dirs[0]) || 0) + 1); continue; }
+    else service = 'files';
+    const id = parts.join('/');
+    // Same path twice means two exports (or a ZIP and its unpacked folder), never two copies in the account.
+    if (seen.has(id)) { repeats++; continue; }
+    seen.set(id, 1);
+    out.push({ id, name, dir: parts.slice(0, -1).join('/'), folder: parts[parts.length - 2] || '', service, size: r.size, stamp: r.stamp, src: r.src });
+  }
+  return { entries: out, skipped, repeats };
+}
+// "IMG(1)-edited.jpg" -> what the file is called without Google's additions.
+function nameForms(name) {
+  let ext = extOf(name), stem = stemOf(name), edited = false, num = '';
+  const strip = s => { const l = s.toLowerCase(); const x = EDITED.find(e => l.endsWith('-' + e)); if (x) { edited = true; return s.slice(0, -x.length - 1); } return s; };
+  let m = stem.match(/^(.*)\((\d+)\)$/);
+  if (m && strip(m[1]) !== m[1]) { num = m[2]; stem = strip(m[1]); } // IMG-edited(1).jpg
+  else stem = strip(stem);
+  const forms = [];
+  if (num) forms.push([stem + ext, num]);
+  else {
+    forms.push([stem + ext, '']);
+    m = stem.match(/^(.*)\((\d+)\)$/);
+    if (m) forms.push([m[1] + ext, m[2]]);
+  }
+  return { forms, edited };
+}
+function sidecarIndex(jsons) {
+  const map = new Map();
+  for (const j of jsons) {
+    let b = j.name.slice(0, -5), n = '';
+    const m = b.match(/^(.*)\((\d+)\)$/);
+    if (m) { b = m[1]; n = m[2]; }
+    map.set(n + '|' + b.toLowerCase(), j);
+  }
+  return map;
+}
+function findSidecar(forms, map) {
+  for (const [base, num] of forms) {
+    const full = (base + '.supplemental-metadata').toLowerCase();
+    // Google cuts sidecar names at 46 characters before ".json".
+    for (let L = full.length; L >= Math.min(base.length, 46); L--) {
+      const j = map.get(num + '|' + full.slice(0, L));
+      if (j) return j;
+    }
+  }
+  return null;
+}
+// One item per thing in the account: original + "-edited" export + Live Photo video count as one.
+function buildItems(entries, meta) {
+  const items = [], dirs = new Map(), flags = { trashed: 0, shared: 0 };
+  for (const e of entries) {
+    if (e.service !== 'photos') {
+      if (e.service === 'drive' && /-info\.json$/i.test(e.name)) continue;
+      items.push(mk(e)); continue;
+    }
+    if (!dirs.has(e.dir)) dirs.set(e.dir, { json: [], media: [] });
+    const d = dirs.get(e.dir);
+    if (/\.json$/i.test(e.name)) d.json.push(e); else if (IMG.test(e.name) || VID.test(e.name)) d.media.push(e);
+  }
+  function mk(e) { return { id: e.id, entry: e, name: e.name, service: e.service, folder: e.folder, dir: e.dir, size: e.size, extra: [], albums: [], edited: false,
+    kind: IMG.test(e.name) ? 'image' : VID.test(e.name) ? 'video' : 'file', url: '', taken: 0, title: e.name, fav: false }; }
+  for (const d of dirs.values()) {
+    const map = sidecarIndex(d.json), byCar = new Map(), byName = new Map(), local = [];
+    const info = d.media.map(e => { const f = nameForms(e.name); return { e, f, car: findSidecar(f.forms, map) }; });
+    info.sort((a, b) => a.f.edited - b.f.edited); // originals first
+    const loose = [];
+    for (const x of info) {
+      const key = x.f.edited && x.f.forms.map(f => (f[1] ? stemOf(f[0]) + '(' + f[1] + ')' + extOf(f[0]) : f[0]).toLowerCase()).find(k => byName.has(k));
+      const owner = (x.car && byCar.get(x.car)) || (key && byName.get(key));
+      if (owner) { owner.extra.push(x.e); if (x.f.edited) owner.edited = true; continue; }
+      if (!x.car && VID.test(x.e.name)) { loose.push(x.e); continue; }
+      const it = mk(x.e);
+      const m = x.car && meta.get(x.car.id);
+      if (m) {
+        it.url = /^https:\/\/photos\.google\.com\//.test(m.url || '') ? m.url : '';
+        it.taken = Number(m.photoTakenTime?.timestamp) || 0; it.title = typeof m.title === 'string' && m.title ? m.title : it.name;
+        it.fav = !!m.favorited; it.trashed = !!m.trashed;
+        const o = m.googlePhotosOrigin || {}; it.shared = 'fromPartnerSharing' in o || 'fromSharedAlbum' in o;
+      }
+      if (x.car) byCar.set(x.car, it);
+      byName.set(x.e.name.toLowerCase(), it); local.push(it);
+    }
+    const stems = new Map(local.filter(i => i.kind === 'image').map(i => [stemOf(i.name).toLowerCase(), i]));
+    for (const v of loose) {
+      const o = stems.get(stemOf(v.name).toLowerCase()) || stems.get(v.name.toLowerCase());
+      if (o) { o.extra.push(v); o.motion = true; o.size += v.size; } else local.push(mk(v));
+    }
+    items.push(...local);
+  }
+  const live = items.filter(i => {
+    if (i.trashed || (i.service === 'photos' && TRASH_DIR.test(i.folder))) { flags.trashed++; return false; }
+    if (i.shared) { flags.shared++; return false; }
+    return true;
+  });
+  return { items: live, flags };
+}
+// Takeout writes a photo once in its year folder and again in every album. That is one photo in the account.
+function mergeAlbumCopies(items) {
+  const isYear = i => YEAR_DIR.test(i.folder);
+  const absorb = (to, from) => {
+    for (const a of [from.folder, ...from.albums]) if (!YEAR_DIR.test(a) && a !== to.folder && !to.albums.includes(a)) to.albums.push(a);
+    to.edited ||= from.edited; to.fav ||= from.fav; to.url ||= from.url; to.taken ||= from.taken;
+  };
+  const out = items.filter(i => i.service !== 'photos'), byUrl = new Map(), rest = [];
+  for (const i of items.filter(i => i.service === 'photos').sort((a, b) => isYear(b) - isYear(a))) {
+    const o = i.url && byUrl.get(i.url);
+    if (o) { absorb(o, i); continue; }
+    if (i.url) byUrl.set(i.url, i);
+    rest.push(i);
+  }
+  const byHash = new Map();
+  for (const i of rest) { if (!i.hash) { out.push(i); continue; } byHash.has(i.hash) ? byHash.get(i.hash).push(i) : byHash.set(i.hash, [i]); }
+  for (const g of byHash.values()) {
+    let own = g.filter(isYear);
+    if (!own.length) { // albums only: real copies are those that sit together in one folder
+      const per = new Map(); g.forEach(i => per.set(i.dir, [...(per.get(i.dir) || []), i]));
+      own = [...per.values()].sort((a, b) => b.length - a.length)[0];
+    }
+    for (const i of g) if (!own.includes(i)) absorb(own.find(o => o.name === i.name) || own[0], i);
+    out.push(...own);
+  }
+  return out;
+}
+
+// ---------- Grouping ----------
+const COPYMARK = /( ?\(\d+\)| ?[-–] ?(copy|copia|còpia|copie|kopie)( ?\(\d+\)| \d+)?| copy( \d+)?)$/i;
+const COPYPRE = /^(copy of|copia de|còpia de|còpia d'|copie de|kopie von) ?/i;
+function baseName(n) {
+  let s = stemOf(n), p;
+  do { p = s; s = s.replace(COPYMARK, '').replace(COPYPRE, '').trim(); } while (s !== p && s);
+  return s || stemOf(n);
+}
+const pixels = i => i.fp ? i.fp.w * i.fp.h_ : 0;
+// Which one to keep: best quality first, then the one that is filed, favourited, edited, and not named like a copy.
+function better(a, b) {
+  const s = i => [pixels(i), i.fp ? Math.round(Math.log2(i.size || 1) * 4) : 0, i.service === 'photos' ? 1 : 0, i.fav ? 1 : 0, i.edited ? 1 : 0,
+    i.albums.length, baseName(i.name) === stemOf(i.name) ? 1 : 0, -i.dir.split('/').length, -i.name.length];
+  const x = s(a), y = s(b);
+  for (let k = 0; k < x.length; k++) if (x[k] !== y[k]) return y[k] - x[k];
+  return a.id < b.id ? -1 : 1;
+}
+function exactGroups(items) {
+  const m = new Map();
+  for (const i of items) if (i.hash) m.has(i.hash) ? m.get(i.hash).push(i) : m.set(i.hash, [i]);
+  return [...m.values()].filter(g => g.length > 1).map(g => g.sort(better));
+}
+function pop(v) { v = v - ((v >>> 1) & 0x55555555) | 0; v = (v & 0x33333333) + ((v >>> 2) & 0x33333333) | 0; return Math.imul((v + (v >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24; }
+const ham = (a, b) => pop(a.h[0] ^ b.h[0]) + pop(a.h[1] ^ b.h[1]);
+// Picture difference on 64x64 grey + 8x8 colour, brightness-aligned. Returns overall and worst-block difference (0-255 scale).
+function diff(a, b) {
+  let ma = 0, mb = 0;
+  for (let i = 0; i < 4096; i++) { ma += a.g[i]; mb += b.g[i]; }
+  const off = (ma - mb) / 4096;
+  let tot = 0, worst = 0;
+  for (let by = 0; by < 64; by += 8) for (let bx = 0; bx < 64; bx += 8) {
+    let s = 0;
+    for (let y = by; y < by + 8; y++) for (let x = bx; x < bx + 8; x++) { const d = a.g[y * 64 + x] - b.g[y * 64 + x] - off; s += d * d; }
+    tot += s; if (s > worst) worst = s;
+  }
+  let col = 0;
+  for (let i = 0; i < 128; i++) { const d = Math.abs(a.c[i] - b.c[i]); if (d > col) col = d; }
+  return { rms: Math.sqrt(tot / 4096), worst: Math.sqrt(worst / 64), off: Math.abs(off), col };
+}
+const sameShape = (a, b) => Math.abs(Math.log((a.w / a.h_) / (b.w / b.h_))) < 0.025;
+function samePicture(a, b) {
+  if (ham(a, b) > 10 || a.flat || b.flat || !sameShape(a, b)) return false;
+  const d = diff(a, b);
+  return d.rms < 3 && d.worst < 5 && d.off < 8 && d.col < 14;
+}
+// Grey difference at the best small offset, because the camera moves a little between shots.
+function shifted(a, b) {
+  let best = Infinity;
+  for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) {
+    let n = 0, s = 0, q = 0;
+    for (let y = Math.max(0, dy); y < 64 + Math.min(0, dy); y++) for (let x = Math.max(0, dx); x < 64 + Math.min(0, dx); x++) {
+      const d = a.g[y * 64 + x] - b.g[(y - dy) * 64 + x - dx]; n++; s += d; q += d * d;
+    }
+    const r = Math.sqrt(q / n - (s / n) ** 2);
+    if (r < best) best = r;
+  }
+  return best;
+}
+function similarShot(a, b) {
+  if (ham(a, b) > 24 || a.flat || b.flat || !sameShape(a, b)) return false;
+  const d = diff(a, b);
+  return d.off < 25 && d.col < 45 && shifted(a, b) < 20;
+}
+const tick = () => new Promise(r => setTimeout(r));
+// Everything in a group matches its best item directly, so chains of "a bit like" never build up.
+async function samePictureGroups(items) {
+  const l = items.filter(i => i.fp).sort(better), used = new Uint8Array(l.length), out = [];
+  const h0 = Int32Array.from(l, i => i.fp.h[0]), h1 = Int32Array.from(l, i => i.fp.h[1]); // flat arrays: this loop runs for every pair
+  let t = Date.now();
+  for (let i = 0; i < l.length; i++) {
+    if (used[i]) continue;
+    const g = [l[i]], a = h0[i], b = h1[i];
+    for (let j = i + 1; j < l.length; j++) if (pop(a ^ h0[j]) + pop(b ^ h1[j]) <= 10 && !used[j] && samePicture(l[i].fp, l[j].fp)) { used[j] = 1; g.push(l[j]); }
+    if (g.length > 1) out.push(g);
+    if (Date.now() - t > 40) { await tick(); t = Date.now(); }
+  }
+  return out;
+}
+async function similarGroups(items, seconds = 120) {
+  let t = Date.now();
+  const l = items.filter(i => i.fp && i.taken).sort((a, b) => a.taken - b.taken), used = new Set(), out = [];
+  for (let i = 0; i < l.length; i++) {
+    if (used.has(i)) continue;
+    const g = [l[i]];
+    for (let j = i + 1; j < l.length && l[j].taken - l[i].taken <= seconds; j++) if (!used.has(j) && similarShot(l[i].fp, l[j].fp)) { used.add(j); g.push(l[j]); }
+    if (g.length > 1) out.push(g.sort(better));
+    if (Date.now() - t > 40) { await tick(); t = Date.now(); }
+  }
+  return out;
+}
+// Drive files called "Report", "Report (1)", "Copy of Report" whose contents differ.
+function versionGroups(items) {
+  const m = new Map();
+  for (const i of items) if (i.service !== 'photos' && i.kind !== 'image') {
+    const k = baseName(i.name).toLowerCase() + extOf(i.name).toLowerCase();
+    m.has(k) ? m.get(k).push(i) : m.set(k, [i]);
+  }
+  return [...m.values()].filter(g => g.length > 1 && g.some(i => baseName(i.name) !== stemOf(i.name)))
+    .map(g => g.sort((a, b) => b.size - a.size));
+}
+
+// ---------- Choices ----------
+// Marks are item ids to delete. A mark is refused if it would leave a group with nothing kept.
+class Choices {
+  constructor(groups) { // {exact, same, similar, versions}
+    this.marks = new Set(); this.cls = new Map(); this.of = new Map(); this.groups = groups;
+    for (const g of groups.exact) for (const i of g) this.cls.set(i.id, g);
+    for (const k of ['same', 'similar', 'versions']) for (const g of groups[k]) for (const i of g) for (const c of this.classOf(i))
+      this.of.set(c.id, [...(this.of.get(c.id) || []), g]);
+  }
+  classOf(i) { return this.cls.get(i.id) || [i]; }
+  alive(i) { return this.classOf(i).some(c => !this.marks.has(c.id)); }
+  groupOk(g) { return g.some(i => this.alive(i)); }
+  itemOk(i) {
+    const gs = this.of.get(i.id) || [];
+    return gs.every(g => this.groupOk(g)) && (this.alive(i) || gs.length > 0);
+  }
+  // Returns false, and changes nothing, when the choice is unsafe.
+  set(items, on) {
+    const before = new Set(this.marks);
+    for (const i of items) on ? this.marks.add(i.id) : this.marks.delete(i.id);
+    if (on && !items.every(i => this.itemOk(i))) { this.marks = before; return false; }
+    return true;
+  }
+}

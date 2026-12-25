@@ -1,0 +1,62 @@
+// Runs inside workers: hashing and picture decoding.
+let heif;
+async function decodeHeic(blob) {
+  if (!heif) {
+    heif = await libheif(); // defined by the libheif bundle, which is placed ahead of this file in the worker
+  }
+  const imgs = new heif.HeifDecoder().decode(new Uint8Array(await blob.arrayBuffer()));
+  if (!imgs.length) throw new Error('not a HEIC picture');
+  const im = imgs.find(i => i.is_primary && i.is_primary()) || imgs[0], w = im.get_width(), h = im.get_height();
+  const id = new ImageData(w, h);
+  await new Promise((ok, no) => im.display(id, r => r ? ok() : no(new Error('HEIC decode failed'))));
+  imgs.forEach(i => i.free());
+  return createImageBitmap(id);
+}
+async function decode(src, name) {
+  const blob = await toBlob(src);
+  const head = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
+  const isHeif = String.fromCharCode(...head.slice(4, 8)) === 'ftyp';
+  try { return await createImageBitmap(blob); } catch (e) { if (isHeif) return decodeHeic(blob); throw e; }
+}
+function shrink(bmp, max) {
+  // Halve repeatedly so big photos and their small copies average down to the same pixels.
+  let w = bmp.width, h = bmp.height, cur = bmp;
+  const k = Math.min(1, max / Math.max(w, h)), W = Math.max(1, Math.round(w * k)), H = Math.max(1, Math.round(h * k));
+  do {
+    w = Math.max(W, Math.ceil(w / 2)); h = Math.max(H, Math.ceil(h / 2));
+    const c = new OffscreenCanvas(w, h), x = c.getContext('2d', { willReadFrequently: w === W && h === H });
+    x.fillStyle = '#fff'; x.fillRect(0, 0, w, h);
+    x.imageSmoothingQuality = 'high'; x.drawImage(cur, 0, 0, w, h); cur = c;
+  } while (w > W || h > H);
+  return cur;
+}
+function resample(px, W, H, n, m, f) { // area average to n x m
+  const out = new Float32Array(n * m);
+  for (let y = 0; y < m; y++) for (let x = 0; x < n; x++) {
+    const x0 = Math.floor(x * W / n), x1 = Math.max(x0 + 1, Math.floor((x + 1) * W / n)), y0 = Math.floor(y * H / m), y1 = Math.max(y0 + 1, Math.floor((y + 1) * H / m));
+    let s = 0;
+    for (let j = y0; j < y1; j++) for (let i = x0; i < x1; i++) s += f(px, (Math.min(j, H - 1) * W + Math.min(i, W - 1)) * 4);
+    out[y * n + x] = s / ((x1 - x0) * (y1 - y0));
+  }
+  return out;
+}
+const lum = (p, i) => .299 * p[i] + .587 * p[i + 1] + .114 * p[i + 2];
+async function fingerprint(src) {
+  const bmp = await decode(src), w = bmp.width, h_ = bmp.height, c = shrink(bmp, 512);
+  bmp.close();
+  const W = c.width, H = c.height, px = c.getContext('2d').getImageData(0, 0, W, H).data;
+  const g = resample(px, W, H, 64, 64, lum), d = resample(px, W, H, 9, 8, lum), h = [0, 0];
+  for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) if (d[y * 9 + x] > d[y * 9 + x + 1]) h[y >> 2] |= 1 << ((y & 3) * 8 + x);
+  const cb = resample(px, W, H, 8, 8, (p, i) => p[i + 2] - lum(p, i)), cr = resample(px, W, H, 8, 8, (p, i) => p[i] - lum(p, i));
+  const col = new Int16Array(128); col.set(cb.map(Math.round)); col.set(cr.map(Math.round), 64);
+  let m = 0, v = 0; for (const q of g) m += q / 4096; for (const q of g) v += (q - m) ** 2 / 4096;
+  return { w, h_, h, g: Uint8Array.from(g, Math.round), c: col, flat: Math.sqrt(v) < 4 };
+}
+async function thumb(src, max) {
+  const bmp = await decode(src), c = shrink(bmp, max); bmp.close();
+  return c.convertToBlob({ type: 'image/jpeg', quality: .8 });
+}
+self.onmessage = async ({ data: { id, op, src, max } }) => {
+  try { self.postMessage({ id, ok: op === 'hash' ? await hashSrc(src) : op === 'fp' ? await fingerprint(src) : await thumb(src, max) }); }
+  catch (e) { self.postMessage({ id, err: String(e && e.message || e) }); }
+};

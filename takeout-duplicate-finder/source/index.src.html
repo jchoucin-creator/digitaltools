@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src blob:; style-src 'unsafe-inline'; img-src blob: data:; media-src blob:">
+<title>Takeout duplicate finder</title>
+<style>
+:root{color-scheme:light dark;--bg:#eef0f1;--card:#fff;--ink:#1b2226;--soft:#566268;--line:#d3d9dc;--go:#0b5c6b;--goink:#fff;--del:#a8261c;--delbg:#fbe9e6;--pic:#dfe4e6}
+@media (prefers-color-scheme:dark){:root{--bg:#14191b;--card:#1f2629;--ink:#e8edef;--soft:#a3b0b5;--line:#364045;--go:#7fcbd9;--goink:#0c2329;--del:#ff9d90;--delbg:#3a201d;--pic:#2a3337}}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:1080px;margin:0 auto;padding:40px 20px 110px}
+h1{font-size:2rem;line-height:1.15;margin:0 0 .5rem;letter-spacing:-.015em;text-wrap:balance}h2{font-size:1.25rem;margin:2rem 0 .25rem}
+p{margin:.5rem 0;max-width:68ch}button,input,a{font:inherit}a{color:var(--go)}
+:focus-visible{outline:3px solid var(--go);outline-offset:2px}
+.btn{display:inline-block;border:1px solid var(--go);background:transparent;color:var(--go);border-radius:6px;padding:.5rem .9rem;cursor:pointer;text-decoration:none;white-space:nowrap}
+.btn.main{background:var(--go);color:var(--goink);font-weight:600}.btn.quiet{border-color:var(--line);color:var(--ink)}.btn:disabled{opacity:.45;cursor:default}
+#start{max-width:680px}.drop{background:var(--card);border:2px dashed var(--line);border-radius:10px;padding:28px;margin:24px 0;display:flex;flex-wrap:wrap;gap:12px;align-items:center}
+.drop p{flex-basis:100%;margin:0 0 4px}.over .drop{border-color:var(--go)}
+ol{padding-left:1.3rem}li{margin:.35rem 0}.soft,.blurb{color:var(--soft)}
+#error{background:var(--delbg);color:var(--del);padding:12px 16px;border-radius:8px;max-width:none}
+progress{width:100%;height:12px;accent-color:var(--go);margin:12px 0}#scan{max-width:560px;padding-top:12vh}#detail{min-height:1.5em;font-variant-numeric:tabular-nums}
+header{display:flex;gap:16px;justify-content:space-between;align-items:start;flex-wrap:wrap}
+#notes{color:var(--soft);font-size:.9rem;padding-left:1.1rem;margin:.5rem 0 1.25rem}
+#tabs{display:flex;flex-wrap:wrap;gap:6px;border-bottom:1px solid var(--line);padding-bottom:12px;margin-bottom:8px}
+#tabs button{border:0;background:transparent;color:var(--ink);padding:.45rem .8rem;border-radius:6px;cursor:pointer}
+#tabs button span{margin-left:.45rem;color:var(--soft);font-variant-numeric:tabular-nums}
+#tabs button[aria-pressed=true]{background:var(--ink);color:var(--bg)}#tabs button[aria-pressed=true] span{color:inherit;opacity:.75}
+.bulk{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0 18px}
+ul.group{list-style:none;margin:0 0 14px;padding:14px;background:var(--card);border-radius:10px;display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:14px}
+.item{margin:0;display:flex;flex-direction:column;gap:8px;min-width:0}
+.pic{border:0;padding:0;background:var(--pic);border-radius:6px;aspect-ratio:4/3;overflow:hidden;cursor:zoom-in;display:grid;place-items:center;color:var(--soft);width:100%}
+.pic img{width:100%;height:100%;object-fit:contain;min-height:0}.ext{font-weight:600}
+.meta{display:flex;flex-direction:column;font-size:.875rem;min-width:0;flex:1}.meta span{color:var(--soft);overflow-wrap:anywhere}.meta strong{overflow-wrap:anywhere;font-weight:600}
+.mark{border:1px solid var(--line);background:transparent;color:var(--ink);border-radius:6px;padding:.45rem;cursor:pointer}
+.gone .mark{background:var(--delbg);color:var(--del);border-color:var(--del);font-weight:600}.gone .pic img{opacity:.4}.gone strong{text-decoration:line-through}
+.todo{list-style:none;padding:0;margin:12px 0}.todo li{display:flex;gap:14px;align-items:center;background:var(--card);margin:0;padding:10px 14px;border-bottom:1px solid var(--line)}
+.todo .pic{width:84px;flex:none}.todo input{width:20px;height:20px;flex:none;accent-color:var(--go)}.todo li:has(:checked){opacity:.55}
+#foot{position:fixed;inset:auto 0 0;background:var(--card);border-top:1px solid var(--line)}#foot div{max-width:1080px;margin:0 auto;padding:12px 20px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+#toast{position:fixed;bottom:84px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:8px;width:max-content;max-width:90vw}
+dialog{border:0;border-radius:10px;background:var(--card);color:var(--ink);max-width:94vw;max-height:94vh;padding:14px}dialog::backdrop{background:rgb(0 0 0/.7)}
+.vh{display:flex;justify-content:space-between;gap:16px;align-items:center;margin-bottom:10px;overflow-wrap:anywhere}#viewer-body img,#viewer-body video{display:block;max-width:90vw;max-height:78vh}
+@media (max-width:560px){main{padding-top:24px}ul.group{grid-template-columns:1fr 1fr}.todo li{flex-wrap:wrap}}
+</style>
+</head>
+<body>
+<main>
+<section id="start">
+  <h1>Find duplicates in your Google Takeout export</h1>
+  <p>See which photos and Drive files are taking up space twice, choose what goes, and get a list of links to delete them in Google.</p>
+  <p id="error" role="alert" hidden></p>
+  <div class="drop">
+    <p>Drop your Takeout ZIP files here, all parts together. There is no need to unpack them.</p>
+    <button class="btn main" id="pickzip" type="button">Choose ZIP files</button>
+    <button class="btn" id="pickdir" type="button">Choose a folder</button>
+    <input type="file" id="zips" accept=".zip,.tgz" multiple hidden><input type="file" id="dir" webkitdirectory hidden>
+  </div>
+  <p class="soft">Your files stay on this computer. This page has no network access and never deletes anything.</p>
+  <h2>If you don’t have an export yet</h2>
+  <ol>
+    <li>Open <a href="https://takeout.google.com" target="_blank" rel="noreferrer">Google Takeout</a>, deselect everything, then select <b>Drive</b> and <b>Google Photos</b>.</li>
+    <li>Choose the <b>.zip</b> format and the largest file size offered, so you get fewer parts.</li>
+    <li>Download every part when Google emails you, then drop them all here.</li>
+  </ol>
+</section>
+<section id="scan" hidden>
+  <h1 id="stage" aria-live="polite">Starting</h1><progress id="bar" max="1"></progress><p id="detail" class="soft"></p>
+  <p class="soft">Keep this tab open and in front. If you stop, the next scan picks up what was already checked.</p>
+  <button class="btn" id="cancel" type="button">Stop</button>
+</section>
+<section id="review" hidden>
+  <header><div><h1>What we found</h1><p id="scanned"></p></div><button class="btn quiet" id="again" type="button">Scan something else</button></header>
+  <ul id="notes"></ul><nav id="tabs" aria-label="Kinds of duplicate"></nav><div id="out"></div>
+  <div id="foot"><div><span id="sum" aria-live="polite"></span><button class="btn main" id="golist" type="button">Go to clean-up list</button></div></div>
+</section>
+</main>
+<div id="toast" role="status" hidden></div>
+<dialog id="viewer"><div class="vh"><span id="viewer-name"></span><button class="btn quiet" id="viewer-close" type="button">Close</button></div><div id="viewer-body"></div></dialog>
+<!-- HEIC pictures are decoded with libheif-js 1.23.7 (LGPL-3.0), unmodified. Source: https://github.com/catdad-experiments/libheif-js -->
+<script type="text/plain" id="heif-src">/*HEIF*/</script>
+<script type="text/plain" id="worker-src">/*WORKER*/</script>
+<script>/*MAIN*/</script>
+</body>
+</html>

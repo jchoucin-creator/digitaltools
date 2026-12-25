@@ -1,0 +1,5 @@
+# Never commit personal exports
+*.zip
+*.tgz
+*.csv
+Takeout/
