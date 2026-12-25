@@ -97,6 +97,10 @@ async function hashSrc(src) {
 function classify(raw) {
   const seen = new Map(), out = [], skipped = new Map();
   let repeats = 0;
+  // Folder names follow the account's language. A top folder that holds "<words> 2023/photo.jpg" is Google Photos whatever it is called.
+  const inTakeout = r => { const p = r.path.split('/').filter(Boolean).map(clean), t = p.findIndex(x => /^takeout$/i.test(x)); return t < 0 ? null : p.slice(t + 1); };
+  const photoTops = new Set();
+  for (const r of raw) { const p = inTakeout(r); if (p && p.length >= 3 && !DRIVE_DIR.test(p[0]) && /\D(19|20)\d\d$/.test(p[1]) && (IMG.test(p[2]) || VID.test(p[2]))) photoTops.add(p[0]); }
   for (const r of raw) {
     let parts = r.path.split('/').filter(Boolean).map(clean);
     const t = parts.findIndex(p => /^takeout$/i.test(p));
@@ -104,7 +108,7 @@ function classify(raw) {
     if (!parts.length) continue;
     const name = parts[parts.length - 1], dirs = parts.slice(0, -1);
     if (/^(\.ds_store|thumbs\.db|desktop\.ini)$/i.test(name) || name.startsWith('._') || !r.size) continue;
-    const pi = dirs.findIndex(p => PHOTOS_DIR.test(p)), di = dirs.findIndex(p => DRIVE_DIR.test(p));
+    const pi = dirs.findIndex((p, i) => PHOTOS_DIR.test(p) || (t >= 0 && i === 0 && photoTops.has(p))), di = dirs.findIndex(p => DRIVE_DIR.test(p));
     let service;
     if (di >= 0 && (pi < 0 || di < pi)) { service = 'drive'; parts = parts.slice(di); }
     else if (pi >= 0) { service = 'photos'; parts = parts.slice(pi); }

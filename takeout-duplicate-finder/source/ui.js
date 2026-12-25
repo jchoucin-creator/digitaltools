@@ -72,6 +72,14 @@ async function each(list, width, label, weight, fn) {
   try { await Promise.all(Array.from({ length: width }, async () => { while (i < list.length) { if (cancelled) throw new Cancel(); const x = list[i++]; await fn(x); did += weight(x); n++; } })); }
   finally { clearInterval(timer); }
 }
+function nothingFound(files, raw, entries, skipped, flags) {
+  const all = 'Select every ZIP part of the export together.';
+  if (flags.trashed + flags.shared) return `This only has photos that are in the trash or shared by other people, so there is nothing to compare. ${all}`;
+  if (entries.some(e => e.service === 'photos')) return `This has photo details (such as .json files) but no photos or videos. They are probably in another part. ${all}`;
+  if (skipped.size) return `This export has ${[...skipped.keys()].slice(0, 6).join(', ')}, but no Google Photos or Drive folder. If you exported those too, they are probably in another part. ${all} Otherwise, make a new export with Drive and Google Photos selected.`;
+  if (raw.length) return `${files.length === 1 ? '“' + files[0].file.name + '” has' : 'These files have'} no photos or Drive files inside, only: ${raw.slice(0, 4).map(r => r.path).join(', ')}. ${all}`;
+  return `${files.length === 1 ? '“' + files[0].file.name + '” is' : 'These files are'} empty. Download the export from Takeout again.`;
+}
 async function scan(files) { // [{path, file}]
   if (!files.length) return;
   $('#error').hidden = true; cancelled = false; show('scan');
@@ -80,7 +88,8 @@ async function scan(files) { // [{path, file}]
     pool ||= await startPool(); notes = [];
     const raw = [], zips = [];
     for (const f of files) {
-      if (/\.zip$/i.test(f.path) && !/(^|\/)takeout\//i.test(f.path) && (files.length === 1 || !f.path.includes('/') || /(^|\/)takeout[^/]*\.zip$/i.test(f.path))) zips.push(f);
+      // Takeout's own ZIPs count wherever they sit, also in a folder called "Takeout". Other ZIPs inside a folder are ordinary files.
+      if (/\.zip$/i.test(f.path) && (!f.path.includes('/') || /(^|\/)takeout-[^/]*\.zip$/i.test(f.path))) zips.push(f);
       else if (/^takeout.*\.(tgz|tar\.gz)$/i.test(f.file.name)) throw new Error('This export is in .tgz format. Export again from Takeout and pick .zip, or unpack it and choose the folder.');
       else raw.push({ path: f.path, size: f.file.size, stamp: 'm' + f.file.lastModified, src: { file: f.file } });
     }
@@ -95,7 +104,7 @@ async function scan(files) { // [{path, file}]
     const jsons = entries.filter(e => e.service === 'photos' && /\.json$/i.test(e.name) && e.size < 2e6), meta = new Map();
     await each(jsons, 8, 'Reading photo details', () => 1, async j => { try { meta.set(j.id, JSON.parse(await (await toBlob(j.src)).text())); } catch {} });
     let { items, flags } = buildItems(entries, meta);
-    if (!items.length) throw new Error('No photos or Drive files found here. Choose the ZIP files you downloaded from Takeout, or the unpacked “Takeout” folder.');
+    if (!items.length) throw new Error(nothingFound(files, raw, entries, skipped, flags));
 
     const sizes = new Map();
     for (const i of items) { const k = i.entry.size; sizes.has(k) ? sizes.get(k).push(i) : sizes.set(k, [i]); }
