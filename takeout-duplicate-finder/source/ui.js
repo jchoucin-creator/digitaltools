@@ -51,10 +51,10 @@ const cache = (() => {
   const req = async (mode, f) => { const d = await db; if (!d) return; return new Promise(r => { try { const q = f(d.transaction('r', mode).objectStore('r')); q.onsuccess = () => r(q.result); q.onerror = () => r(); } catch { r(); } }); };
   return { get: k => req('readonly', s => s.get(k)), put: (k, v) => req('readwrite', s => s.put(v, k)) };
 })();
-async function cached(op, e) {
-  const k = [op, 1, e.id, e.size, e.stamp].join('|'), hit = await cache.get(k);
-  if (hit) return hit;
-  const v = await pool.run(op, e.src); cache.put(k, v); return v;
+async function cached(op, e, arg) {
+  const k = [op, 2, e.id, e.size, e.stamp].join('|'), hit = await cache.get(k);
+  if (hit !== undefined) return hit;
+  const v = await pool.run(op, e.src, arg); cache.put(k, v); return v;
 }
 
 // ---------- Scan ----------
@@ -77,12 +77,12 @@ function nothingFound(files, raw, entries, skipped, flags) {
   if (flags.trashed + flags.shared) return `This only has photos that are in the trash or shared by other people, so there is nothing to compare. ${all}`;
   if (entries.some(e => e.service === 'photos')) return `This has photo details (such as .json files) but no photos or videos. They are probably in another part. ${all}`;
   if (skipped.size) return `This export has ${[...skipped.keys()].slice(0, 6).join(', ')}, but no Google Photos or Drive folder. If you exported those too, they are probably in another part. ${all} Otherwise, make a new export with Drive and Google Photos selected.`;
-  if (raw.length) return `${files.length === 1 ? '“' + files[0].file.name + '” has' : 'These files have'} no photos or Drive files inside, only: ${raw.slice(0, 4).map(r => r.path).join(', ')}. ${all}`;
+  if (raw.length) return `${files.length === 1 ? '“' + files[0].file.name + '” has' : 'These files have'} no files to compare inside, only: ${raw.slice(0, 4).map(r => r.path).join(', ')}. ${all}`;
   return `${files.length === 1 ? '“' + files[0].file.name + '” is' : 'These files are'} empty. Download the export from Takeout again.`;
 }
 const SCANHINT = 'Keep this tab open and in front. If you stop, the next scan picks up what was already checked.';
 async function scan(files) { // [{path, file}]
-  if (!files.length) return;
+  if (!files.length) { $('#error').textContent = 'The browser passed on no files from there. The folder may be empty, or the browser may not be allowed to read it. On a Mac, check System Settings, Privacy & Security, Files and Folders.'; $('#error').hidden = false; return; }
   $('#error').hidden = true; cancelled = false; show('scan'); $('#scanhint').textContent = SCANHINT;
   try {
     if (!globalThis.crypto?.subtle || !globalThis.OffscreenCanvas || !globalThis.DecompressionStream) throw new Error('This browser is missing something the scan needs. Open this page in an up-to-date Chrome or Edge.');
@@ -95,13 +95,13 @@ async function scan(files) { // [{path, file}]
       else raw.push({ path: f.path, size: f.file.size, stamp: 'm' + f.file.lastModified, src: { file: f.file } });
     }
     await each(zips, 2, 'Opening ZIP files', () => 1, async z => {
-      try { for (const e of await readZip(z.file)) raw.push(e); } catch (e) { throw e instanceof Cancel ? e : new Error(z.file.name + ': ' + e.message); }
+      try { for (const e of await readZip(z.file)) raw.push(e); } catch (e) { if (e instanceof Cancel || files.length === zips.length) throw e instanceof Cancel ? e : new Error(z.file.name + ': ' + e.message); notes.push(`${z.file.name} could not be opened, so its contents were not compared.`); }
     });
     const parts = new Map();
     for (const z of zips) { const m = z.file.name.match(/^(takeout-.+)-(\d{3})\b.*\.zip$/i); if (m) parts.set(m[1], [...(parts.get(m[1]) || []), +m[2]]); }
     for (const p of parts.values()) { const miss = []; for (let i = 1; i < Math.max(...p); i++) if (!p.includes(i)) miss.push(i); if (miss.length) notes.push(`Part ${miss.join(', ')} of this export was not included, so duplicates in it are not shown.`); }
 
-    const { entries, skipped, repeats } = classify(raw);
+    const { entries, skipped, left } = classify(raw);
     const jsons = entries.filter(e => e.service === 'photos' && /\.json$/i.test(e.name) && e.size < 2e6), meta = new Map();
     await each(jsons, 8, 'Reading photo details', () => 1, async j => { try { meta.set(j.id, JSON.parse(await (await toBlob(j.src)).text())); } catch {} });
     let { items, flags } = buildItems(entries, meta);
@@ -118,13 +118,18 @@ async function scan(files) { // [{path, file}]
     }
     let unread = 0;
     await each(need, pool.size, 'Comparing files', i => i.entry.size + 1e5, async i => { try { i.hash = await cached('hash', i.entry); } catch { unread++; } });
-    items = mergeAlbumCopies(items);
+    const beforeMerge = items.length; items = mergeAlbumCopies(items); const albumCopies = beforeMerge - items.length;
 
     const reps = new Map(), looks = [];
     for (const i of items) if (i.kind === 'image' && !NODECODE.test(i.name)) { const k = i.hash || i.id; reps.has(k) ? reps.get(k).push(i) : (reps.set(k, [i]), looks.push(k)); }
     let undecoded = 0;
-    await each(looks, pool.size, 'Looking at each photo', () => 1, async k => { const g = reps.get(k); try { const fp = await cached('fp', g[0].entry); g.forEach(i => i.fp = fp); } catch { undecoded += g.length; } });
+    await each(looks, pool.size, 'Looking at each photo', () => 1, async k => { const g = reps.get(k); try { const fp = await cached('fp', g[0].entry); g.forEach(i => { i.fp = fp; i.taken ||= fp.t; }); } catch { undecoded += g.length; } });
     undecoded += items.filter(i => i.kind === 'image' && NODECODE.test(i.name)).length;
+
+    const texts = new Map();
+    for (const i of items) if (TEXTDOC.test(i.name) && i.size >= 40 && i.size < 3e8) { const k = i.hash || i.id; texts.has(k) ? texts.get(k).push(i) : texts.set(k, [i]); }
+    let unreadDocs = 0;
+    await each([...texts.values()], pool.size, 'Reading documents', g => g[0].size + 1e5, async g => { try { const k = await cached('text', g[0].entry, extOf(g[0].name)); g.forEach(i => i.text = k); } catch { unreadDocs++; } });
 
     $('#stage').textContent = 'Matching similar photos'; $('#detail').textContent = ''; $('#bar').removeAttribute('value'); await tick();
     const exact = exactGroups(items), extra = new Set(exact.flatMap(g => g.slice(1).map(i => i.id)));
@@ -133,9 +138,10 @@ async function scan(files) { // [{path, file}]
     if (cancelled) throw new Cancel();
     const low = new Set(same.flatMap(g => g.slice(1).map(i => i.id)));
     const similar = await similarGroups(uniq.filter(i => !low.has(i.id)));
-    const versions = versionGroups(uniq);
+    const content = contentGroups(uniq), alike = new Set(content.flatMap(g => g.slice(1).map(i => i.id)));
+    const versions = versionGroups(uniq.filter(i => !alike.has(i.id)));
     const waste = g => g.slice(1).reduce((s, i) => s + i.size, 0);
-    G = { exact, same, similar, versions }; for (const k in G) G[k].sort((a, b) => waste(b) - waste(a));
+    G = { exact, same, similar, content, versions }; for (const k in G) G[k].sort((a, b) => waste(b) - waste(a));
     ITEMS = items; result = null;
     C = new Choices(G);
     const saved = store.get('marks');
@@ -143,16 +149,22 @@ async function scan(files) { // [{path, file}]
     for (const k in G) for (const g of G[k]) for (const i of g) if (saved[i.id] === 1) C.set([i], true);
     for (const k in G) for (const g of G[k]) for (const i of g) if (saved[i.id] === 2) C.set([i], true, true);
 
-    const nPh = items.filter(i => i.service === 'photos').length, nDr = items.length - nPh;
-    $('#scanned').textContent = `Checked ${nPh.toLocaleString()} photos and videos and ${plural(nDr, 'other file')}.`;
+    const inItems = items.reduce((s, i) => s + i.files.length, 0), out = raw.length - inItems;
+    $('#scanned').textContent = `Looked at ${plural(raw.length, 'file')}: ` + Object.entries(KINDS).map(([k, [, one]]) => [items.filter(i => category(i) === k).length, one]).filter(x => x[0]).map(x => plural(...x)).join(', ') + '.';
     if (flags.trashed) notes.push(`${plural(flags.trashed, 'item')} in the Google Photos trash left out. Trash still uses storage until you empty it.`);
     if (flags.shared) notes.push(`${plural(flags.shared, 'item')} shared by other people left out, because they don’t use your storage.`);
-    if (repeats) notes.push(`${plural(repeats, 'file')} appeared in more than one export. Each was counted once.`);
+    if (albumCopies) notes.push(`${plural(albumCopies, 'album copy').replace('copys', 'copies')} made by Takeout counted together with the original photo.`);
+    const WHY = { repeat: 'also in another export', package: 'inside apps, libraries or projects such as GarageBand, where removing a file would break them', internal: 'inside code or system folders', empty: 'empty', system: 'system files', takeout: 'Takeout’s own data files', bin: 'already in a “To delete” folder' };
+    const known = Object.values(left).reduce((a, b) => a + b, 0), rest = out - known - flags.trashed - flags.shared;
+    if (rest > 0) left.details = rest; WHY.details = 'Takeout photo details';
+    const why = Object.entries(WHY).filter(([k]) => left[k]).map(([k, t]) => `${left[k].toLocaleString()} ${t}`);
+    if (why.length) notes.push('Not compared: ' + why.join('; ') + '.');
     if (undecoded) notes.push(`${plural(undecoded, 'picture')} couldn’t be displayed (RAW, TIFF or damaged). Only identical copies of those are found.`);
-    if (unread) notes.push(`${plural(unread, 'file')} couldn’t be read and were not compared.`);
-    if (skipped.size) notes.push(`Not checked: ${[...skipped.keys()].join(', ')}.`);
+    if (unread) notes.push(`${plural(unread, 'file')} couldn’t be read, so duplicates among them are missed. If they are in iCloud, download them to this computer first.`);
+    if (unreadDocs) notes.push(`${plural(unreadDocs, 'document')} couldn’t be opened (protected or damaged). Only identical copies of those are found.`);
+    if (skipped.size) notes.push(`Takeout services not checked: ${[...skipped.keys()].join(', ')}.`);
     $('#notes').replaceChildren(...notes.map(n => h('li', {}, n)));
-    tab = Object.keys(G).find(k => G[k].length) || 'exact'; page = 1; show('review'); render();
+    kind = ''; tab = Object.keys(G).find(k => G[k].length) || 'exact'; page = 1; show('review'); render();
   } catch (e) {
     pool?.clear(); show('start');
     if (!(e instanceof Cancel)) { $('#error').textContent = e.message; $('#error').hidden = false; console.error(e); }
@@ -160,13 +172,15 @@ async function scan(files) { // [{path, file}]
 }
 
 // ---------- Review ----------
-let tab = 'exact', page = 1;
+let tab = 'exact', page = 1, kind = '';
+const KINDS = { photo: ['Photos', 'photo'], video: ['Videos', 'video'], document: ['Documents', 'document'], audio: ['Audio', 'audio file'], other: ['Other', 'other file'] };
 const PAGE = 25;
 const TABS = {
-  exact: ['Identical', 'The contents match exactly, so deleting the extra copies loses nothing. The extras are already marked for you.'],
+  exact: ['Identical', 'Files of any kind whose contents match exactly, whatever they are called, so deleting the extra copies loses nothing. The extras are already marked for you.'],
   same: ['Same photo, other version', 'The same picture saved again, usually resized or resent by WhatsApp. The best-quality one comes first. Nothing is marked until you choose. With screenshots and scanned pages, look closely: a small difference in the text can be missed.'],
   similar: ['Similar shots', 'Different photos that look alike and were taken within two minutes of each other. Look closely before you choose, because every one you delete is a different photo.'],
-  versions: ['File versions', 'Files with names like “Report” and “Report (1)” but different contents. They may hold different work, so open them before deleting.'],
+  content: ['Same document', 'Word, Excel, PowerPoint, OpenDocument and text files with the same text and pictures, and PDFs that differ only in their date and other hidden details. Layout and formatting of documents are not compared, so open them if that matters. Nothing is marked until you choose.'],
+  versions: ['File versions', 'Files with names like “Report”, “Report (1)” and “Report 2” but different contents. They may hold different work, so open them before deleting.'],
 };
 const thumbs = new Map();
 const watcher = new IntersectionObserver(es => { for (const e of es) if (e.isIntersecting) { watcher.unobserve(e.target); e.target.load(); } }, { rootMargin: '300px' });
@@ -195,7 +209,7 @@ async function preview(i) {
   } catch { body.replaceChildren('This file can’t be previewed here.'); }
   d.addEventListener('close', () => { body.replaceChildren(); if (url) setTimeout(() => URL.revokeObjectURL(url), 5000); }, { once: true });
 }
-const where = i => (i.service === 'photos' ? 'Google Photos' : i.service === 'drive' ? 'Drive' : 'Folder') + (i.service === 'photos' ? (i.albums.length ? ', album ' + i.albums.join(', ') : i.folder && !YEAR_DIR.test(i.folder) && !PHOTOS_DIR.test(i.folder) ? ', album ' + i.folder : '') : ': ' + (i.dir.split('/').slice(i.service === 'drive' ? 1 : 0).join(' / ') || (i.service === 'drive' ? 'My Drive' : 'top level')));
+const where = i => i.entry.again ? 'Folder: ' + i.entry.path.split('/').slice(0, -1).join(' / ') : (i.service === 'photos' ? 'Google Photos' : i.service === 'drive' ? 'Drive' : 'Folder') + (i.service === 'photos' ? (i.albums.length ? ', album ' + i.albums.join(', ') : i.folder && !YEAR_DIR.test(i.folder) && !PHOTOS_DIR.test(i.folder) ? ', album ' + i.folder : '') : ': ' + (i.dir.split('/').slice(i.service === 'drive' ? 1 : 0).join(' / ') || (i.service === 'drive' ? 'My Drive' : 'top level')));
 const facts = i => [fmt(i.size), i.fp && `${i.fp.w} × ${i.fp.h_}`, i.taken && new Date(i.taken * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: tab === 'similar' ? 'medium' : 'short' })].filter(Boolean).join(' · ');
 function card(i, k, redraw, sharp) {
   const set = k === 'exact' ? [i] : C.classOf(i), gone = set.every(c => C.marks.has(c.id));
@@ -224,8 +238,11 @@ function render() {
   totals(); $('#golist').hidden = tab === 'list';
   const out = $('#out');
   if (tab === 'list') return out.replaceChildren(...listView());
-  const gs = G[tab], [, blurb] = TABS[tab];
-  if (!gs.length) return out.replaceChildren(h('p', { className: 'blurb' }, 'None found.'));
+  const all = G[tab], [, blurb] = TABS[tab], count = k => all.filter(g => category(g[0]) === k).length;
+  const kinds = Object.keys(KINDS).filter(count); if (!kinds.includes(kind)) kind = '';
+  const gs = kind ? all.filter(g => category(g[0]) === kind) : all;
+  const chips = kinds.length > 1 ? h('div', { className: 'chips', role: 'group', 'aria-label': 'Show only' }, ...['', ...kinds].map(k => { const b = h('button', { type: 'button' }, `${k ? KINDS[k][0] : 'All'} ${(k ? count(k) : all.length).toLocaleString()}`); b.setAttribute('aria-pressed', kind === k); b.onclick = () => { kind = k; page = 1; render(); }; return b; })) : '';
+  if (!gs.length) return out.replaceChildren(h('p', { className: 'blurb' }, 'None found. The lines above show how many files were compared and what was left out.'));
   const bulk = h('div', { className: 'bulk' }), act = (label, on) => { const b = h('button', { type: 'button', className: 'btn quiet' }, label); b.onclick = () => {
     for (const g of gs) for (const i of on ? g.slice(1) : g) { const s = tab === 'exact' ? [i] : C.classOf(i); C.set(s, on); }
     remember(gs.flat().flatMap(i => tab === 'exact' ? [i] : C.classOf(i))); render(); }; bulk.append(b); };
@@ -239,10 +256,10 @@ function render() {
     bulk.append(b);
   }
   if (tab === 'similar') act('Keep only the best of each, mark the rest', true);
-  if (tab === 'exact' || tab === 'same') act(tab === 'same' ? 'Keep the best of each, mark the rest' : 'Mark all extra copies', true);
+  if (tab === 'exact' || tab === 'same' || tab === 'content') act(tab !== 'exact' ? 'Keep the best of each, mark the rest' : 'Mark all extra copies', true);
   act('Clear marks here', false);
   const more = gs.length > page * PAGE ? h('button', { type: 'button', className: 'btn', onclick: () => { page++; const y = scrollY; render(); scrollTo(0, y); } }, `Show more (${(gs.length - page * PAGE).toLocaleString()} left)`) : null;
-  out.replaceChildren(h('p', { className: 'blurb' }, blurb), bulk, ...gs.slice(0, page * PAGE).map(g => groupEl(g, tab)), ...(more ? [more] : []));
+  out.replaceChildren(h('p', { className: 'blurb' }, blurb), chips, bulk, ...gs.slice(0, page * PAGE).map(g => groupEl(g, tab)), ...(more ? [more] : []));
 }
 
 // ---------- Clean-up list ----------

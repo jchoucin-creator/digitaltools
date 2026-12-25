@@ -27,6 +27,7 @@ header{display:flex;gap:16px;justify-content:space-between;align-items:start;fle
 #tabs button{border:0;background:transparent;color:var(--ink);padding:.45rem .8rem;border-radius:6px;cursor:pointer}
 #tabs button span{margin-left:.45rem;color:var(--soft);font-variant-numeric:tabular-nums}
 #tabs button[aria-pressed=true]{background:var(--ink);color:var(--bg)}#tabs button[aria-pressed=true] span{color:inherit;opacity:.75}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}.chips button{border:1px solid var(--line);background:transparent;color:var(--ink);border-radius:99px;padding:.25rem .8rem;cursor:pointer;font-size:.9rem}.chips button[aria-pressed=true]{border-color:var(--go);color:var(--go);font-weight:600}
 .bulk{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0 18px}
 ul.group{list-style:none;margin:0 0 14px;padding:14px;background:var(--card);border-radius:10px;display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:14px}
 li.warn{grid-column:1/-1;margin:0}.warn,.meta span.warn{color:var(--del);font-weight:600}
@@ -48,17 +49,17 @@ dialog{border:0;border-radius:10px;background:var(--card);color:var(--ink);max-w
 <body>
 <main>
 <section id="start">
-  <h1>Find duplicates in your Google Takeout export</h1>
-  <p>See which photos and Drive files are taking up space twice, choose what goes, and gather it in one folder to throw away.</p>
+  <h1>Find duplicate files in a folder or a Google Takeout export</h1>
+  <p>See which photos, videos, documents and other files are taking up space twice, choose what goes, and gather it in one folder to throw away.</p>
   <p id="error" role="alert" hidden></p>
   <div class="drop">
-    <p>Drop your Takeout ZIP files here, all parts together. To clear duplicates from your disk, unpack the ZIPs first and choose the folder instead.</p>
-    <button class="btn main" id="pickzip" type="button">Choose ZIP files</button>
-    <button class="btn" id="pickdir" type="button">Choose a folder</button>
+    <p>Choose any folder, such as your Desktop, or drop Takeout ZIP files here, all parts together. To clear duplicates from an export, unpack it first and choose the folder.</p>
+    <button class="btn main" id="pickdir" type="button">Choose a folder</button>
+    <button class="btn" id="pickzip" type="button">Choose ZIP files</button>
     <input type="file" id="zips" accept=".zip,.tgz" multiple hidden><input type="file" id="dir" webkitdirectory hidden>
   </div>
   <p class="soft">Your files stay on this computer. This page has no network access and never deletes anything. It only moves files if you tell it to.</p>
-  <h2>If you don’t have an export yet</h2>
+  <h2>To check your Google files</h2>
   <ol>
     <li>Open <a href="https://takeout.google.com" target="_blank" rel="noreferrer">Google Takeout</a>, deselect everything, then select <b>Drive</b> and <b>Google Photos</b>.</li>
     <li>Choose the <b>.zip</b> format and the largest file size offered, so you get fewer parts.</li>

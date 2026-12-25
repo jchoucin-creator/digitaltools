@@ -1,6 +1,12 @@
 // Pure logic: ZIP index, Takeout layout, grouping. No DOM, so it can be tested on its own.
 const IMG = /\.(jpe?g|png|gif|webp|bmp|heic|heif|avif|tiff?|dng|cr2|cr3|nef|arw|orf|rw2|raf)$/i;
 const VID = /\.(mp4|mov|m4v|avi|3gp|mkv|webm|mpe?g|wmv|mts|m2ts|mp|mv)$/i;
+const AUD = /\.(mp3|m4a|aac|wav|flac|ogg|oga|opus|wma|aiff?|mid|midi|amr)$/i;
+const DOC = /\.(pdf|docx?|docm|dotx|odt|rtf|txt|md|pages|xlsx?|xlsm|ods|csv|tsv|numbers|pptx?|ppsx|odp|key|epub|mscz|mscx|musicxml|mxl|sib|gdoc|gsheet|gslides)$/i;
+const TEXTDOC = /\.(pdf|docx|docm|pptx|ppsx|xlsx|xlsm|odt|ods|odp|txt|md)$/i;
+// Takeout's own bookkeeping in services other than Drive: many tiny files that are alike by nature.
+const BOOKKEEPING = /\.(json|html?|css|js|ics|vcf|mbox|csv)$/i;
+const category = i => i.kind === 'image' ? 'photo' : i.kind === 'video' ? 'video' : AUD.test(i.name) ? 'audio' : DOC.test(i.name) ? 'document' : 'other';
 const NODECODE = /\.(tiff?|dng|cr2|cr3|nef|arw|orf|rw2|raf)$/i;
 const EDITED = ['edited', 'effects', 'smile', 'mix', 'editat', 'editada', 'ha editado', 'editado', 'editada', 'modifié', 'bearbeitet',
   'modificato', 'bewerkt', 'edytowane', 'muokattu', '編集済み', 'измененный', 'düzenlendi', '已修改', '已編輯'];
@@ -94,36 +100,52 @@ async function hashSrc(src) {
 }
 
 // ---------- Takeout layout ----------
-// Adds service ('photos' | 'drive' | 'files' | 'skip'), dir and name to raw entries, and drops repeats of the same export path.
+// App projects and libraries that look like one file in Finder but are folders. Taking a file out of one would break it.
+const PACKAGE = /\.(app|photoslibrary|aplibrary|imovielibrary|fcpbundle|musiclibrary|tvlibrary|band|logicx|pages|numbers|key|rtfd|bundle|framework|plugin|xcodeproj|lrdata|lrlibrary|sketchbook)$/i;
+const INTERNAL = /^(\.git|node_modules|\.svn|\.venv|__pycache__|\.trash(es)?)$/i;
+// Adds service ('photos' | 'drive' | 'files'), dir and name to raw entries. `left` counts what is not compared, and why.
 function classify(raw) {
-  const seen = new Map(), out = [], skipped = new Map();
-  let repeats = 0;
+  const seen = new Map(), out = [], skipped = new Map(), left = {};
+  const leave = why => { left[why] = (left[why] || 0) + 1; };
+  const split = r => { const p = r.path.split('/').filter(Boolean).map(clean), t = p.findIndex(x => /^takeout$/i.test(x)); return { t, parts: t >= 0 ? p.slice(t + 1) : p, full: p }; };
   // Folder names follow the account's language. A top folder that holds "<words> 2023/photo.jpg" is Google Photos whatever it is called.
-  const inTakeout = r => { const p = r.path.split('/').filter(Boolean).map(clean), t = p.findIndex(x => /^takeout$/i.test(x)); return t < 0 ? null : p.slice(t + 1); };
-  const photoTops = new Set();
-  for (const r of raw) { const p = inTakeout(r); if (p && p.length >= 3 && !DRIVE_DIR.test(p[0]) && /\D(19|20)\d\d$/.test(p[1]) && (IMG.test(p[2]) || VID.test(p[2]))) photoTops.add(p[0]); }
+  const photoTops = new Set(), carDirs = new Set();
   for (const r of raw) {
-    if (BIN_DIR.test(r.path)) continue; // files this tool already set aside
-    let parts = r.path.split('/').filter(Boolean).map(clean);
-    const t = parts.findIndex(p => /^takeout$/i.test(p));
-    if (t >= 0) parts = parts.slice(t + 1);
-    if (!parts.length) continue;
-    const name = parts[parts.length - 1], dirs = parts.slice(0, -1);
-    if (/^(\.ds_store|thumbs\.db|desktop\.ini)$/i.test(name) || name.startsWith('._') || !r.size) continue;
-    const pi = dirs.findIndex((p, i) => PHOTOS_DIR.test(p) || (t >= 0 && i === 0 && photoTops.has(p))), di = dirs.findIndex(p => DRIVE_DIR.test(p));
-    let service;
-    if (di >= 0 && (pi < 0 || di < pi)) { service = 'drive'; parts = parts.slice(di); }
-    else if (pi >= 0) { service = 'photos'; parts = parts.slice(pi); }
-    else if (dirs.some(p => YEAR_DIR.test(p))) service = 'photos';
-    else if (t >= 0) { if (dirs.length) skipped.set(dirs[0], (skipped.get(dirs[0]) || 0) + 1); continue; }
-    else service = 'files';
-    const id = parts.join('/');
-    // Same path twice means two exports (or a ZIP and its unpacked folder), never two copies in the account.
-    if (seen.has(id)) { repeats++; continue; }
-    seen.set(id, 1);
-    out.push({ id, name, dir: parts.slice(0, -1).join('/'), folder: parts[parts.length - 2] || '', service, path: r.path, size: r.size, stamp: r.stamp, src: r.src });
+    const { t, parts: p } = split(r);
+    if (t >= 0 && p.length >= 3 && !DRIVE_DIR.test(p[0]) && /\D(19|20)\d\d$/.test(p[1]) && (IMG.test(p[2]) || VID.test(p[2]))) photoTops.add(p[0]);
+    if (t < 0 && /\.json$/i.test(p[p.length - 1])) carDirs.add(p.slice(0, -1).join('/'));
   }
-  return { entries: out, skipped, repeats };
+  for (const r of raw) {
+    if (BIN_DIR.test(r.path)) { leave('bin'); continue; } // files this tool already set aside
+    let { t, parts, full } = split(r);
+    if (!parts.length) continue;
+    const name = parts[parts.length - 1], dirs = parts.slice(0, -1), disk = r.src.lho === undefined;
+    if (/^(\.ds_store|\.localized|thumbs\.db|desktop\.ini|icon\r?)$/i.test(name) || name.startsWith('._')) { leave('system'); continue; }
+    if (dirs.some(d => INTERNAL.test(d))) { leave('internal'); continue; }
+    if (dirs.some(d => PACKAGE.test(d))) { leave('package'); continue; }
+    if (!r.size) { leave('empty'); continue; }
+    let service = 'files';
+    if (t >= 0) { // a Takeout export
+      const pi = dirs.findIndex((p, i) => PHOTOS_DIR.test(p) || YEAR_DIR.test(p) || (i === 0 && photoTops.has(p)));
+      if (dirs.length && DRIVE_DIR.test(dirs[0])) service = 'drive';
+      else if (pi >= 0) { service = 'photos'; parts = parts.slice(pi); }
+      else if (!dirs.length || BOOKKEEPING.test(name)) { leave('takeout'); if (dirs.length) skipped.set(dirs[0], 1); continue; }
+    } else { // an ordinary folder, or a Takeout subfolder chosen on its own
+      const pi = dirs.findIndex(p => PHOTOS_DIR.test(p) || YEAR_DIR.test(p));
+      if (pi >= 0 && carDirs.has(dirs.join('/'))) { service = 'photos'; parts = parts.slice(pi); }
+    }
+    let id = parts.join('/'), dir = parts.slice(0, -1).join('/'), again = false;
+    if (seen.has(id)) {
+      // The same export path in two ZIPs, or in a ZIP and its unpacked folder, is one file in the account.
+      // Two places on disk are two files.
+      if (!disk || !seen.get(id)) { leave('repeat'); continue; }
+      id = full.join('/'); dir = full.slice(0, -1).join('/'); again = true;
+    }
+    seen.set(id, disk);
+    out.push({ id, name, dir, folder: parts[parts.length - 2] || '', service, again, path: r.path, size: r.size, stamp: r.stamp, src: r.src });
+  }
+  for (const e of out) if (e.service === 'files') skipped.delete(e.id.split('/')[0]);
+  return { entries: out, skipped, left };
 }
 // "IMG(1)-edited.jpg" -> what the file is called without Google's additions.
 function nameForms(name) {
@@ -172,7 +194,7 @@ function buildItems(entries, meta) {
     }
     if (!dirs.has(e.dir)) dirs.set(e.dir, { json: [], media: [] });
     const d = dirs.get(e.dir);
-    if (/\.json$/i.test(e.name)) d.json.push(e); else if (IMG.test(e.name) || VID.test(e.name)) d.media.push(e);
+    if (/\.json$/i.test(e.name)) d.json.push(e); else if (IMG.test(e.name) || VID.test(e.name)) d.media.push(e); else items.push(Object.assign(mk(e), { service: 'files' }));
   }
   function mk(e) { return { id: e.id, entry: e, name: e.name, service: e.service, folder: e.folder, dir: e.dir, size: e.size, extra: [], albums: [], edited: false,
     kind: IMG.test(e.name) ? 'image' : VID.test(e.name) ? 'video' : 'file', taken: 0, files: [e], title: e.name, fav: false }; }
@@ -189,7 +211,7 @@ function buildItems(entries, meta) {
       const it = mk(x.e);
       const m = x.car && meta.get(x.car.id);
       if (m) {
-        it.url = typeof m.url === 'string' ? m.url : ''; // identifies the photo, never opened
+        it.url = typeof m.url === 'string' && !x.e.again ? m.url : ''; // identifies the photo, never opened
         it.taken = Number(m.photoTakenTime?.timestamp) || 0; it.title = typeof m.title === 'string' && m.title ? m.title : it.name;
         it.fav = !!m.favorited; it.trashed = !!m.trashed;
         const o = m.googlePhotosOrigin || {}; it.shared = 'fromPartnerSharing' in o || 'fromSharedAlbum' in o;
@@ -251,7 +273,7 @@ function baseName(n) {
 const pixels = i => i.fp ? i.fp.w * i.fp.h_ : 0;
 // Which one to keep: best quality first, then the one that is filed, favourited, edited, and not named like a copy.
 function better(a, b) {
-  const s = i => [pixels(i), i.fp ? Math.round(Math.log2(i.size || 1) * 4) : 0, i.service === 'photos' ? 1 : 0, i.fav ? 1 : 0, i.edited ? 1 : 0,
+  const s = i => [pixels(i), i.fp ? Math.round(Math.log2(i.size || 1) * 4) : 0, i.service === 'photos' ? 2 : i.service === 'drive' ? 1 : 0, i.fav ? 1 : 0, i.edited ? 1 : 0,
     i.albums.length, baseName(i.name) === stemOf(i.name) ? 1 : 0, -i.dir.split('/').length, -i.name.length];
   const x = s(a), y = s(b);
   for (let k = 0; k < x.length; k++) if (x[k] !== y[k]) return y[k] - x[k];
@@ -330,14 +352,23 @@ async function similarGroups(items, seconds = 120) {
   }
   return out;
 }
-// Drive files called "Report", "Report (1)", "Copy of Report" whose contents differ.
-function versionGroups(items) {
+// Documents whose text and pictures match although the files differ, such as two exports of a copied Google Doc.
+function contentGroups(items) {
   const m = new Map();
-  for (const i of items) if (i.service !== 'photos' && i.kind !== 'image') {
-    const k = baseName(i.name).toLowerCase() + extOf(i.name).toLowerCase();
-    m.has(k) ? m.get(k).push(i) : m.set(k, [i]);
+  for (const i of items) if (i.text) m.has(i.text) ? m.get(i.text).push(i) : m.set(i.text, [i]);
+  return [...m.values()].filter(g => g.length > 1).map(g => g.sort(better));
+}
+// Files called "Report", "Report (1)", "Copy of Report" whose contents differ.
+function versionGroups(items) {
+  const l = items.filter(i => i.service !== 'photos' && i.kind !== 'image'), m = new Map(), ext = i => extOf(i.name).toLowerCase();
+  const plain = new Set(l.map(i => stemOf(i.name).toLowerCase() + ext(i)));
+  for (const i of l) {
+    let k = baseName(i.name).toLowerCase();
+    // "Report 2" or "Report-1" counts as a version only when there is also a plain "Report"; "Unit 1" and "Unit 2" alone do not.
+    const n = k.match(/^(.*\D)[ -]\d$/); if (n && plain.has(n[1].trim() + ext(i))) k = n[1].trim();
+    k += ext(i); m.has(k) ? m.get(k).push(i) : m.set(k, [i]);
   }
-  return [...m.values()].filter(g => g.length > 1 && g.some(i => baseName(i.name) !== stemOf(i.name)))
+  return [...m.values()].filter(g => g.length > 1 && new Set(g.map(i => i.name.toLowerCase())).size > 1)
     .map(g => g.sort((a, b) => b.size - a.size));
 }
 
@@ -347,7 +378,7 @@ class Choices {
   constructor(groups) { // {exact, same, similar, versions}
     this.marks = new Set(); this.cls = new Map(); this.of = new Map(); this.groups = groups;
     for (const g of groups.exact) for (const i of g) this.cls.set(i.id, g);
-    for (const k of ['same', 'similar', 'versions']) for (const g of groups[k]) for (const i of g) for (const c of this.classOf(i))
+    for (const k of ['same', 'similar', 'content', 'versions']) for (const g of groups[k]) for (const i of g) for (const c of this.classOf(i))
       this.of.set(c.id, [...(this.of.get(c.id) || []), g]);
   }
   classOf(i) { return this.cls.get(i.id) || [i]; }

@@ -41,6 +41,23 @@ function resample(px, W, H, n, m, f) { // area average to n x m
   return out;
 }
 const lum = (p, i) => .299 * p[i] + .587 * p[i + 1] + .114 * p[i + 2];
+// When the picture was taken, from its EXIF data, in seconds. 0 if it doesn't say.
+async function takenAt(blob) {
+  const head = new Uint8Array(await blob.slice(0, 12).arrayBuffer()), heic = String.fromCharCode(...head.slice(4, 8)) === 'ftyp';
+  const u = new Uint8Array(await blob.slice(0, heic ? Math.min(blob.size, 2e7) : 262144).arrayBuffer());
+  for (let p = 0; p + 14 < u.length; p++) {
+    if (u[p] !== 69 || u[p + 1] !== 120 || u[p + 2] !== 105 || u[p + 3] !== 102 || u[p + 4] || u[p + 5]) continue; // "Exif\0\0"
+    const d = new DataView(u.buffer, p + 6), le = d.getUint16(0) === 0x4949;
+    if ((!le && d.getUint16(0) !== 0x4d4d) || d.getUint16(2, le) !== 42) continue;
+    try {
+      const find = (off, tag) => { for (let i = 0, n = d.getUint16(off, le); i < n; i++) if (d.getUint16(off + 2 + i * 12, le) === tag) return d.getUint32(off + 10 + i * 12, le); return 0; };
+      const sub = find(d.getUint32(4, le), 0x8769), at = sub && find(sub, 0x9003);
+      const m = at && String.fromCharCode(...u.slice(p + 6 + at, p + 25 + at)).match(/^(\d{4}):(\d\d):(\d\d) (\d\d):(\d\d):(\d\d)$/);
+      return m && +m[1] ? new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]).getTime() / 1000 : 0;
+    } catch { return 0; }
+  }
+  return 0;
+}
 async function fingerprint(src) {
   const bmp = await decode(src), w = bmp.width, h_ = bmp.height, c = shrink(bmp, 512);
   bmp.close();
@@ -50,13 +67,45 @@ async function fingerprint(src) {
   const cb = resample(px, W, H, 8, 8, (p, i) => p[i + 2] - lum(p, i)), cr = resample(px, W, H, 8, 8, (p, i) => p[i] - lum(p, i));
   const col = new Int16Array(128); col.set(cb.map(Math.round)); col.set(cr.map(Math.round), 64);
   let m = 0, v = 0; for (const q of g) m += q / 4096; for (const q of g) v += (q - m) ** 2 / 4096;
-  return { w, h_, h, g: Uint8Array.from(g, Math.round), c: col, flat: Math.sqrt(v) < 4 };
+  return { w, h_, h, t: await takenAt(await toBlob(src)).catch(() => 0), g: Uint8Array.from(g, Math.round), c: col, flat: Math.sqrt(v) < 4 };
 }
 async function thumb(src, max) {
   const bmp = await decode(src), c = shrink(bmp, max); bmp.close();
   return c.convertToBlob({ type: 'image/jpeg', quality: .8 });
 }
-const runJob = async (op, src, max) => op === 'ping' ? 1 : op === 'hash' ? hashSrc(src) : op === 'fp' ? fingerprint(src) : thumb(src, max);
+// A key for what a document says: all its text without spacing, plus the pictures inside. Null when there is too little to compare.
+async function textKey(src, name) {
+  const blob = await toBlob(src);
+  if (/\.pdf$/i.test(name)) { // the whole file, minus the dates, ids and offsets that change every time the same PDF is made again
+    if (blob.size > 6e7) return null;
+    const s = new TextDecoder('latin1').decode(await blob.arrayBuffer());
+    return hashSrc({ file: new Blob([s.replace(/D:\d{8,14}[^)\s>]{0,8}/g, '').replace(/\/ID\s*\[[^\]]{0,300}\]/g, '').replace(/(uuid:)[0-9a-f-]{32,36}/gi, '').replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[^<"]{0,8}/g, '').replace(/\d{10} \d{5} [nf]/g, '').replace(/startxref\s+\d+/g, '')]) });
+  }
+  let text = '', pics = [];
+  if (/\.(txt|md)$/i.test(name)) {
+    if (blob.size > 2e7) return null;
+    text = await blob.text();
+  } else {
+    const parts = await readZip(blob), num = p => +(p.match(/(\d+)\.xml$/) || [0, 0])[1];
+    const want = /^(word\/(document|header\d*|footer\d*|footnotes|endnotes|comments)\.xml|ppt\/(slides|notesSlides)\/[^/]+\.xml|xl\/sharedStrings\.xml|xl\/worksheets\/[^/]+\.xml|content\.xml)$/;
+    const xml = parts.filter(p => want.test(p.path)).sort((a, b) => { const x = a.path.replace(/\d+\.xml$/, ''), y = b.path.replace(/\d+\.xml$/, ''); return x < y ? -1 : x > y ? 1 : num(a.path) - num(b.path); });
+    if (!xml.length || xml.reduce((s, p) => s + p.size, 0) > 1e8) return null;
+    for (const p of xml) {
+      let s = await (await toBlob(p.src)).text();
+      if (p.path.startsWith('xl/worksheets/')) s = [...s.matchAll(/<c r="([A-Z]+\d+)"([^>]*[^/])?>(.*?)<\/c>/gs)].map(m => m[1] + '=' + (/t="s"/.test(m[2] || '') ? 's' : '') + m[3].replace(/<[^>]+>/g, '|')).join(';');
+      else if (p.path === 'xl/sharedStrings.xml') s = s.replace(/<\/si>/g, '|').replace(/<[^>]+>/g, '');
+      else if (p.path === 'content.xml') s = s.slice(Math.max(0, s.indexOf('<office:body'))).replace(/ office:value="([^"]*)"/g, '>$1<x ').replace(/<[^>]+>/g, '');
+      else s = [...s.matchAll(/<(?:w|a):t(?: [^>]*)?>([^<]*)</g)].map(m => m[1]).join('');
+      text += s;
+    }
+    pics = parts.filter(p => /(^|\/)(media|Pictures|embeddings|charts)\//.test(p.path) && !p.path.endsWith('.rels') && p.size).map(p => p.stamp + ':' + p.size).sort();
+    text = text.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#(x?)([0-9a-f]+);/gi, (_, x, n) => { const c = parseInt(n, x ? 16 : 10); return c < 0x110000 ? String.fromCodePoint(c) : ''; }).replace(/&amp;/g, '&');
+  }
+  text = text.normalize('NFC').replace(/[\s\u00a0\u200b\ufeff]+/g, '');
+  if (text.length < 40) return null;
+  return hashSrc({ file: new Blob([/\.(pptx|ppsx|odp)$/i.test(name) ? 'slides\n' : /\.(xlsx|xlsm|ods)$/i.test(name) ? 'sheet\n' : 'text\n', text, '\n', pics.join(',')]) });
+}
+const runJob = async (op, src, max) => op === 'ping' ? 1 : op === 'hash' ? hashSrc(src) : op === 'fp' ? fingerprint(src) : op === 'text' ? textKey(src, max) : thumb(src, max);
 if (typeof document === 'undefined') self.onmessage = async ({ data: { id, op, src, max } }) => {
   try { self.postMessage({ id, ok: await runJob(op, src, max) }); }
   catch (e) { self.postMessage({ id, err: String(e && e.message || e) }); }

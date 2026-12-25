@@ -27,6 +27,7 @@ header{display:flex;gap:16px;justify-content:space-between;align-items:start;fle
 #tabs button{border:0;background:transparent;color:var(--ink);padding:.45rem .8rem;border-radius:6px;cursor:pointer}
 #tabs button span{margin-left:.45rem;color:var(--soft);font-variant-numeric:tabular-nums}
 #tabs button[aria-pressed=true]{background:var(--ink);color:var(--bg)}#tabs button[aria-pressed=true] span{color:inherit;opacity:.75}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}.chips button{border:1px solid var(--line);background:transparent;color:var(--ink);border-radius:99px;padding:.25rem .8rem;cursor:pointer;font-size:.9rem}.chips button[aria-pressed=true]{border-color:var(--go);color:var(--go);font-weight:600}
 .bulk{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0 18px}
 ul.group{list-style:none;margin:0 0 14px;padding:14px;background:var(--card);border-radius:10px;display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:14px}
 li.warn{grid-column:1/-1;margin:0}.warn,.meta span.warn{color:var(--del);font-weight:600}
@@ -48,17 +49,17 @@ dialog{border:0;border-radius:10px;background:var(--card);color:var(--ink);max-w
 <body>
 <main>
 <section id="start">
-  <h1>Find duplicates in your Google Takeout export</h1>
-  <p>See which photos and Drive files are taking up space twice, choose what goes, and gather it in one folder to throw away.</p>
+  <h1>Find duplicate files in a folder or a Google Takeout export</h1>
+  <p>See which photos, videos, documents and other files are taking up space twice, choose what goes, and gather it in one folder to throw away.</p>
   <p id="error" role="alert" hidden></p>
   <div class="drop">
-    <p>Drop your Takeout ZIP files here, all parts together. To clear duplicates from your disk, unpack the ZIPs first and choose the folder instead.</p>
-    <button class="btn main" id="pickzip" type="button">Choose ZIP files</button>
-    <button class="btn" id="pickdir" type="button">Choose a folder</button>
+    <p>Choose any folder, such as your Desktop, or drop Takeout ZIP files here, all parts together. To clear duplicates from an export, unpack it first and choose the folder.</p>
+    <button class="btn main" id="pickdir" type="button">Choose a folder</button>
+    <button class="btn" id="pickzip" type="button">Choose ZIP files</button>
     <input type="file" id="zips" accept=".zip,.tgz" multiple hidden><input type="file" id="dir" webkitdirectory hidden>
   </div>
   <p class="soft">Your files stay on this computer. This page has no network access and never deletes anything. It only moves files if you tell it to.</p>
-  <h2>If you don’t have an export yet</h2>
+  <h2>To check your Google files</h2>
   <ol>
     <li>Open <a href="https://takeout.google.com" target="_blank" rel="noreferrer">Google Takeout</a>, deselect everything, then select <b>Drive</b> and <b>Google Photos</b>.</li>
     <li>Choose the <b>.zip</b> format and the largest file size offered, so you get fewer parts.</li>
@@ -92,6 +93,12 @@ if (typeof exports === 'object' && typeof module === 'object') {
 <script type="text/plain" id="worker-src">// Pure logic: ZIP index, Takeout layout, grouping. No DOM, so it can be tested on its own.
 const IMG = /\.(jpe?g|png|gif|webp|bmp|heic|heif|avif|tiff?|dng|cr2|cr3|nef|arw|orf|rw2|raf)$/i;
 const VID = /\.(mp4|mov|m4v|avi|3gp|mkv|webm|mpe?g|wmv|mts|m2ts|mp|mv)$/i;
+const AUD = /\.(mp3|m4a|aac|wav|flac|ogg|oga|opus|wma|aiff?|mid|midi|amr)$/i;
+const DOC = /\.(pdf|docx?|docm|dotx|odt|rtf|txt|md|pages|xlsx?|xlsm|ods|csv|tsv|numbers|pptx?|ppsx|odp|key|epub|mscz|mscx|musicxml|mxl|sib|gdoc|gsheet|gslides)$/i;
+const TEXTDOC = /\.(pdf|docx|docm|pptx|ppsx|xlsx|xlsm|odt|ods|odp|txt|md)$/i;
+// Takeout's own bookkeeping in services other than Drive: many tiny files that are alike by nature.
+const BOOKKEEPING = /\.(json|html?|css|js|ics|vcf|mbox|csv)$/i;
+const category = i => i.kind === 'image' ? 'photo' : i.kind === 'video' ? 'video' : AUD.test(i.name) ? 'audio' : DOC.test(i.name) ? 'document' : 'other';
 const NODECODE = /\.(tiff?|dng|cr2|cr3|nef|arw|orf|rw2|raf)$/i;
 const EDITED = ['edited', 'effects', 'smile', 'mix', 'editat', 'editada', 'ha editado', 'editado', 'editada', 'modifié', 'bearbeitet',
   'modificato', 'bewerkt', 'edytowane', 'muokattu', '編集済み', 'измененный', 'düzenlendi', '已修改', '已編輯'];
@@ -185,36 +192,52 @@ async function hashSrc(src) {
 }
 
 // ---------- Takeout layout ----------
-// Adds service ('photos' | 'drive' | 'files' | 'skip'), dir and name to raw entries, and drops repeats of the same export path.
+// App projects and libraries that look like one file in Finder but are folders. Taking a file out of one would break it.
+const PACKAGE = /\.(app|photoslibrary|aplibrary|imovielibrary|fcpbundle|musiclibrary|tvlibrary|band|logicx|pages|numbers|key|rtfd|bundle|framework|plugin|xcodeproj|lrdata|lrlibrary|sketchbook)$/i;
+const INTERNAL = /^(\.git|node_modules|\.svn|\.venv|__pycache__|\.trash(es)?)$/i;
+// Adds service ('photos' | 'drive' | 'files'), dir and name to raw entries. `left` counts what is not compared, and why.
 function classify(raw) {
-  const seen = new Map(), out = [], skipped = new Map();
-  let repeats = 0;
+  const seen = new Map(), out = [], skipped = new Map(), left = {};
+  const leave = why => { left[why] = (left[why] || 0) + 1; };
+  const split = r => { const p = r.path.split('/').filter(Boolean).map(clean), t = p.findIndex(x => /^takeout$/i.test(x)); return { t, parts: t >= 0 ? p.slice(t + 1) : p, full: p }; };
   // Folder names follow the account's language. A top folder that holds "<words> 2023/photo.jpg" is Google Photos whatever it is called.
-  const inTakeout = r => { const p = r.path.split('/').filter(Boolean).map(clean), t = p.findIndex(x => /^takeout$/i.test(x)); return t < 0 ? null : p.slice(t + 1); };
-  const photoTops = new Set();
-  for (const r of raw) { const p = inTakeout(r); if (p && p.length >= 3 && !DRIVE_DIR.test(p[0]) && /\D(19|20)\d\d$/.test(p[1]) && (IMG.test(p[2]) || VID.test(p[2]))) photoTops.add(p[0]); }
+  const photoTops = new Set(), carDirs = new Set();
   for (const r of raw) {
-    if (BIN_DIR.test(r.path)) continue; // files this tool already set aside
-    let parts = r.path.split('/').filter(Boolean).map(clean);
-    const t = parts.findIndex(p => /^takeout$/i.test(p));
-    if (t >= 0) parts = parts.slice(t + 1);
-    if (!parts.length) continue;
-    const name = parts[parts.length - 1], dirs = parts.slice(0, -1);
-    if (/^(\.ds_store|thumbs\.db|desktop\.ini)$/i.test(name) || name.startsWith('._') || !r.size) continue;
-    const pi = dirs.findIndex((p, i) => PHOTOS_DIR.test(p) || (t >= 0 && i === 0 && photoTops.has(p))), di = dirs.findIndex(p => DRIVE_DIR.test(p));
-    let service;
-    if (di >= 0 && (pi < 0 || di < pi)) { service = 'drive'; parts = parts.slice(di); }
-    else if (pi >= 0) { service = 'photos'; parts = parts.slice(pi); }
-    else if (dirs.some(p => YEAR_DIR.test(p))) service = 'photos';
-    else if (t >= 0) { if (dirs.length) skipped.set(dirs[0], (skipped.get(dirs[0]) || 0) + 1); continue; }
-    else service = 'files';
-    const id = parts.join('/');
-    // Same path twice means two exports (or a ZIP and its unpacked folder), never two copies in the account.
-    if (seen.has(id)) { repeats++; continue; }
-    seen.set(id, 1);
-    out.push({ id, name, dir: parts.slice(0, -1).join('/'), folder: parts[parts.length - 2] || '', service, path: r.path, size: r.size, stamp: r.stamp, src: r.src });
+    const { t, parts: p } = split(r);
+    if (t >= 0 && p.length >= 3 && !DRIVE_DIR.test(p[0]) && /\D(19|20)\d\d$/.test(p[1]) && (IMG.test(p[2]) || VID.test(p[2]))) photoTops.add(p[0]);
+    if (t < 0 && /\.json$/i.test(p[p.length - 1])) carDirs.add(p.slice(0, -1).join('/'));
   }
-  return { entries: out, skipped, repeats };
+  for (const r of raw) {
+    if (BIN_DIR.test(r.path)) { leave('bin'); continue; } // files this tool already set aside
+    let { t, parts, full } = split(r);
+    if (!parts.length) continue;
+    const name = parts[parts.length - 1], dirs = parts.slice(0, -1), disk = r.src.lho === undefined;
+    if (/^(\.ds_store|\.localized|thumbs\.db|desktop\.ini|icon\r?)$/i.test(name) || name.startsWith('._')) { leave('system'); continue; }
+    if (dirs.some(d => INTERNAL.test(d))) { leave('internal'); continue; }
+    if (dirs.some(d => PACKAGE.test(d))) { leave('package'); continue; }
+    if (!r.size) { leave('empty'); continue; }
+    let service = 'files';
+    if (t >= 0) { // a Takeout export
+      const pi = dirs.findIndex((p, i) => PHOTOS_DIR.test(p) || YEAR_DIR.test(p) || (i === 0 && photoTops.has(p)));
+      if (dirs.length && DRIVE_DIR.test(dirs[0])) service = 'drive';
+      else if (pi >= 0) { service = 'photos'; parts = parts.slice(pi); }
+      else if (!dirs.length || BOOKKEEPING.test(name)) { leave('takeout'); if (dirs.length) skipped.set(dirs[0], 1); continue; }
+    } else { // an ordinary folder, or a Takeout subfolder chosen on its own
+      const pi = dirs.findIndex(p => PHOTOS_DIR.test(p) || YEAR_DIR.test(p));
+      if (pi >= 0 && carDirs.has(dirs.join('/'))) { service = 'photos'; parts = parts.slice(pi); }
+    }
+    let id = parts.join('/'), dir = parts.slice(0, -1).join('/'), again = false;
+    if (seen.has(id)) {
+      // The same export path in two ZIPs, or in a ZIP and its unpacked folder, is one file in the account.
+      // Two places on disk are two files.
+      if (!disk || !seen.get(id)) { leave('repeat'); continue; }
+      id = full.join('/'); dir = full.slice(0, -1).join('/'); again = true;
+    }
+    seen.set(id, disk);
+    out.push({ id, name, dir, folder: parts[parts.length - 2] || '', service, again, path: r.path, size: r.size, stamp: r.stamp, src: r.src });
+  }
+  for (const e of out) if (e.service === 'files') skipped.delete(e.id.split('/')[0]);
+  return { entries: out, skipped, left };
 }
 // "IMG(1)-edited.jpg" -> what the file is called without Google's additions.
 function nameForms(name) {
@@ -263,7 +286,7 @@ function buildItems(entries, meta) {
     }
     if (!dirs.has(e.dir)) dirs.set(e.dir, { json: [], media: [] });
     const d = dirs.get(e.dir);
-    if (/\.json$/i.test(e.name)) d.json.push(e); else if (IMG.test(e.name) || VID.test(e.name)) d.media.push(e);
+    if (/\.json$/i.test(e.name)) d.json.push(e); else if (IMG.test(e.name) || VID.test(e.name)) d.media.push(e); else items.push(Object.assign(mk(e), { service: 'files' }));
   }
   function mk(e) { return { id: e.id, entry: e, name: e.name, service: e.service, folder: e.folder, dir: e.dir, size: e.size, extra: [], albums: [], edited: false,
     kind: IMG.test(e.name) ? 'image' : VID.test(e.name) ? 'video' : 'file', taken: 0, files: [e], title: e.name, fav: false }; }
@@ -280,7 +303,7 @@ function buildItems(entries, meta) {
       const it = mk(x.e);
       const m = x.car && meta.get(x.car.id);
       if (m) {
-        it.url = typeof m.url === 'string' ? m.url : ''; // identifies the photo, never opened
+        it.url = typeof m.url === 'string' && !x.e.again ? m.url : ''; // identifies the photo, never opened
         it.taken = Number(m.photoTakenTime?.timestamp) || 0; it.title = typeof m.title === 'string' && m.title ? m.title : it.name;
         it.fav = !!m.favorited; it.trashed = !!m.trashed;
         const o = m.googlePhotosOrigin || {}; it.shared = 'fromPartnerSharing' in o || 'fromSharedAlbum' in o;
@@ -342,7 +365,7 @@ function baseName(n) {
 const pixels = i => i.fp ? i.fp.w * i.fp.h_ : 0;
 // Which one to keep: best quality first, then the one that is filed, favourited, edited, and not named like a copy.
 function better(a, b) {
-  const s = i => [pixels(i), i.fp ? Math.round(Math.log2(i.size || 1) * 4) : 0, i.service === 'photos' ? 1 : 0, i.fav ? 1 : 0, i.edited ? 1 : 0,
+  const s = i => [pixels(i), i.fp ? Math.round(Math.log2(i.size || 1) * 4) : 0, i.service === 'photos' ? 2 : i.service === 'drive' ? 1 : 0, i.fav ? 1 : 0, i.edited ? 1 : 0,
     i.albums.length, baseName(i.name) === stemOf(i.name) ? 1 : 0, -i.dir.split('/').length, -i.name.length];
   const x = s(a), y = s(b);
   for (let k = 0; k < x.length; k++) if (x[k] !== y[k]) return y[k] - x[k];
@@ -421,14 +444,23 @@ async function similarGroups(items, seconds = 120) {
   }
   return out;
 }
-// Drive files called "Report", "Report (1)", "Copy of Report" whose contents differ.
-function versionGroups(items) {
+// Documents whose text and pictures match although the files differ, such as two exports of a copied Google Doc.
+function contentGroups(items) {
   const m = new Map();
-  for (const i of items) if (i.service !== 'photos' && i.kind !== 'image') {
-    const k = baseName(i.name).toLowerCase() + extOf(i.name).toLowerCase();
-    m.has(k) ? m.get(k).push(i) : m.set(k, [i]);
+  for (const i of items) if (i.text) m.has(i.text) ? m.get(i.text).push(i) : m.set(i.text, [i]);
+  return [...m.values()].filter(g => g.length > 1).map(g => g.sort(better));
+}
+// Files called "Report", "Report (1)", "Copy of Report" whose contents differ.
+function versionGroups(items) {
+  const l = items.filter(i => i.service !== 'photos' && i.kind !== 'image'), m = new Map(), ext = i => extOf(i.name).toLowerCase();
+  const plain = new Set(l.map(i => stemOf(i.name).toLowerCase() + ext(i)));
+  for (const i of l) {
+    let k = baseName(i.name).toLowerCase();
+    // "Report 2" or "Report-1" counts as a version only when there is also a plain "Report"; "Unit 1" and "Unit 2" alone do not.
+    const n = k.match(/^(.*\D)[ -]\d$/); if (n && plain.has(n[1].trim() + ext(i))) k = n[1].trim();
+    k += ext(i); m.has(k) ? m.get(k).push(i) : m.set(k, [i]);
   }
-  return [...m.values()].filter(g => g.length > 1 && g.some(i => baseName(i.name) !== stemOf(i.name)))
+  return [...m.values()].filter(g => g.length > 1 && new Set(g.map(i => i.name.toLowerCase())).size > 1)
     .map(g => g.sort((a, b) => b.size - a.size));
 }
 
@@ -438,7 +470,7 @@ class Choices {
   constructor(groups) { // {exact, same, similar, versions}
     this.marks = new Set(); this.cls = new Map(); this.of = new Map(); this.groups = groups;
     for (const g of groups.exact) for (const i of g) this.cls.set(i.id, g);
-    for (const k of ['same', 'similar', 'versions']) for (const g of groups[k]) for (const i of g) for (const c of this.classOf(i))
+    for (const k of ['same', 'similar', 'content', 'versions']) for (const g of groups[k]) for (const i of g) for (const c of this.classOf(i))
       this.of.set(c.id, [...(this.of.get(c.id) || []), g]);
   }
   classOf(i) { return this.cls.get(i.id) || [i]; }
@@ -537,6 +569,23 @@ function resample(px, W, H, n, m, f) { // area average to n x m
   return out;
 }
 const lum = (p, i) => .299 * p[i] + .587 * p[i + 1] + .114 * p[i + 2];
+// When the picture was taken, from its EXIF data, in seconds. 0 if it doesn't say.
+async function takenAt(blob) {
+  const head = new Uint8Array(await blob.slice(0, 12).arrayBuffer()), heic = String.fromCharCode(...head.slice(4, 8)) === 'ftyp';
+  const u = new Uint8Array(await blob.slice(0, heic ? Math.min(blob.size, 2e7) : 262144).arrayBuffer());
+  for (let p = 0; p + 14 < u.length; p++) {
+    if (u[p] !== 69 || u[p + 1] !== 120 || u[p + 2] !== 105 || u[p + 3] !== 102 || u[p + 4] || u[p + 5]) continue; // "Exif\0\0"
+    const d = new DataView(u.buffer, p + 6), le = d.getUint16(0) === 0x4949;
+    if ((!le && d.getUint16(0) !== 0x4d4d) || d.getUint16(2, le) !== 42) continue;
+    try {
+      const find = (off, tag) => { for (let i = 0, n = d.getUint16(off, le); i < n; i++) if (d.getUint16(off + 2 + i * 12, le) === tag) return d.getUint32(off + 10 + i * 12, le); return 0; };
+      const sub = find(d.getUint32(4, le), 0x8769), at = sub && find(sub, 0x9003);
+      const m = at && String.fromCharCode(...u.slice(p + 6 + at, p + 25 + at)).match(/^(\d{4}):(\d\d):(\d\d) (\d\d):(\d\d):(\d\d)$/);
+      return m && +m[1] ? new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]).getTime() / 1000 : 0;
+    } catch { return 0; }
+  }
+  return 0;
+}
 async function fingerprint(src) {
   const bmp = await decode(src), w = bmp.width, h_ = bmp.height, c = shrink(bmp, 512);
   bmp.close();
@@ -546,13 +595,45 @@ async function fingerprint(src) {
   const cb = resample(px, W, H, 8, 8, (p, i) => p[i + 2] - lum(p, i)), cr = resample(px, W, H, 8, 8, (p, i) => p[i] - lum(p, i));
   const col = new Int16Array(128); col.set(cb.map(Math.round)); col.set(cr.map(Math.round), 64);
   let m = 0, v = 0; for (const q of g) m += q / 4096; for (const q of g) v += (q - m) ** 2 / 4096;
-  return { w, h_, h, g: Uint8Array.from(g, Math.round), c: col, flat: Math.sqrt(v) < 4 };
+  return { w, h_, h, t: await takenAt(await toBlob(src)).catch(() => 0), g: Uint8Array.from(g, Math.round), c: col, flat: Math.sqrt(v) < 4 };
 }
 async function thumb(src, max) {
   const bmp = await decode(src), c = shrink(bmp, max); bmp.close();
   return c.convertToBlob({ type: 'image/jpeg', quality: .8 });
 }
-const runJob = async (op, src, max) => op === 'ping' ? 1 : op === 'hash' ? hashSrc(src) : op === 'fp' ? fingerprint(src) : thumb(src, max);
+// A key for what a document says: all its text without spacing, plus the pictures inside. Null when there is too little to compare.
+async function textKey(src, name) {
+  const blob = await toBlob(src);
+  if (/\.pdf$/i.test(name)) { // the whole file, minus the dates, ids and offsets that change every time the same PDF is made again
+    if (blob.size > 6e7) return null;
+    const s = new TextDecoder('latin1').decode(await blob.arrayBuffer());
+    return hashSrc({ file: new Blob([s.replace(/D:\d{8,14}[^)\s>]{0,8}/g, '').replace(/\/ID\s*\[[^\]]{0,300}\]/g, '').replace(/(uuid:)[0-9a-f-]{32,36}/gi, '').replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[^<"]{0,8}/g, '').replace(/\d{10} \d{5} [nf]/g, '').replace(/startxref\s+\d+/g, '')]) });
+  }
+  let text = '', pics = [];
+  if (/\.(txt|md)$/i.test(name)) {
+    if (blob.size > 2e7) return null;
+    text = await blob.text();
+  } else {
+    const parts = await readZip(blob), num = p => +(p.match(/(\d+)\.xml$/) || [0, 0])[1];
+    const want = /^(word\/(document|header\d*|footer\d*|footnotes|endnotes|comments)\.xml|ppt\/(slides|notesSlides)\/[^/]+\.xml|xl\/sharedStrings\.xml|xl\/worksheets\/[^/]+\.xml|content\.xml)$/;
+    const xml = parts.filter(p => want.test(p.path)).sort((a, b) => { const x = a.path.replace(/\d+\.xml$/, ''), y = b.path.replace(/\d+\.xml$/, ''); return x < y ? -1 : x > y ? 1 : num(a.path) - num(b.path); });
+    if (!xml.length || xml.reduce((s, p) => s + p.size, 0) > 1e8) return null;
+    for (const p of xml) {
+      let s = await (await toBlob(p.src)).text();
+      if (p.path.startsWith('xl/worksheets/')) s = [...s.matchAll(/<c r="([A-Z]+\d+)"([^>]*[^/])?>(.*?)<\/c>/gs)].map(m => m[1] + '=' + (/t="s"/.test(m[2] || '') ? 's' : '') + m[3].replace(/<[^>]+>/g, '|')).join(';');
+      else if (p.path === 'xl/sharedStrings.xml') s = s.replace(/<\/si>/g, '|').replace(/<[^>]+>/g, '');
+      else if (p.path === 'content.xml') s = s.slice(Math.max(0, s.indexOf('<office:body'))).replace(/ office:value="([^"]*)"/g, '>$1<x ').replace(/<[^>]+>/g, '');
+      else s = [...s.matchAll(/<(?:w|a):t(?: [^>]*)?>([^<]*)</g)].map(m => m[1]).join('');
+      text += s;
+    }
+    pics = parts.filter(p => /(^|\/)(media|Pictures|embeddings|charts)\//.test(p.path) && !p.path.endsWith('.rels') && p.size).map(p => p.stamp + ':' + p.size).sort();
+    text = text.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#(x?)([0-9a-f]+);/gi, (_, x, n) => { const c = parseInt(n, x ? 16 : 10); return c < 0x110000 ? String.fromCodePoint(c) : ''; }).replace(/&amp;/g, '&');
+  }
+  text = text.normalize('NFC').replace(/[\s\u00a0\u200b\ufeff]+/g, '');
+  if (text.length < 40) return null;
+  return hashSrc({ file: new Blob([/\.(pptx|ppsx|odp)$/i.test(name) ? 'slides\n' : /\.(xlsx|xlsm|ods)$/i.test(name) ? 'sheet\n' : 'text\n', text, '\n', pics.join(',')]) });
+}
+const runJob = async (op, src, max) => op === 'ping' ? 1 : op === 'hash' ? hashSrc(src) : op === 'fp' ? fingerprint(src) : op === 'text' ? textKey(src, max) : thumb(src, max);
 if (typeof document === 'undefined') self.onmessage = async ({ data: { id, op, src, max } }) => {
   try { self.postMessage({ id, ok: await runJob(op, src, max) }); }
   catch (e) { self.postMessage({ id, err: String(e && e.message || e) }); }
@@ -561,6 +642,12 @@ if (typeof document === 'undefined') self.onmessage = async ({ data: { id, op, s
 <script>// Pure logic: ZIP index, Takeout layout, grouping. No DOM, so it can be tested on its own.
 const IMG = /\.(jpe?g|png|gif|webp|bmp|heic|heif|avif|tiff?|dng|cr2|cr3|nef|arw|orf|rw2|raf)$/i;
 const VID = /\.(mp4|mov|m4v|avi|3gp|mkv|webm|mpe?g|wmv|mts|m2ts|mp|mv)$/i;
+const AUD = /\.(mp3|m4a|aac|wav|flac|ogg|oga|opus|wma|aiff?|mid|midi|amr)$/i;
+const DOC = /\.(pdf|docx?|docm|dotx|odt|rtf|txt|md|pages|xlsx?|xlsm|ods|csv|tsv|numbers|pptx?|ppsx|odp|key|epub|mscz|mscx|musicxml|mxl|sib|gdoc|gsheet|gslides)$/i;
+const TEXTDOC = /\.(pdf|docx|docm|pptx|ppsx|xlsx|xlsm|odt|ods|odp|txt|md)$/i;
+// Takeout's own bookkeeping in services other than Drive: many tiny files that are alike by nature.
+const BOOKKEEPING = /\.(json|html?|css|js|ics|vcf|mbox|csv)$/i;
+const category = i => i.kind === 'image' ? 'photo' : i.kind === 'video' ? 'video' : AUD.test(i.name) ? 'audio' : DOC.test(i.name) ? 'document' : 'other';
 const NODECODE = /\.(tiff?|dng|cr2|cr3|nef|arw|orf|rw2|raf)$/i;
 const EDITED = ['edited', 'effects', 'smile', 'mix', 'editat', 'editada', 'ha editado', 'editado', 'editada', 'modifié', 'bearbeitet',
   'modificato', 'bewerkt', 'edytowane', 'muokattu', '編集済み', 'измененный', 'düzenlendi', '已修改', '已編輯'];
@@ -654,36 +741,52 @@ async function hashSrc(src) {
 }
 
 // ---------- Takeout layout ----------
-// Adds service ('photos' | 'drive' | 'files' | 'skip'), dir and name to raw entries, and drops repeats of the same export path.
+// App projects and libraries that look like one file in Finder but are folders. Taking a file out of one would break it.
+const PACKAGE = /\.(app|photoslibrary|aplibrary|imovielibrary|fcpbundle|musiclibrary|tvlibrary|band|logicx|pages|numbers|key|rtfd|bundle|framework|plugin|xcodeproj|lrdata|lrlibrary|sketchbook)$/i;
+const INTERNAL = /^(\.git|node_modules|\.svn|\.venv|__pycache__|\.trash(es)?)$/i;
+// Adds service ('photos' | 'drive' | 'files'), dir and name to raw entries. `left` counts what is not compared, and why.
 function classify(raw) {
-  const seen = new Map(), out = [], skipped = new Map();
-  let repeats = 0;
+  const seen = new Map(), out = [], skipped = new Map(), left = {};
+  const leave = why => { left[why] = (left[why] || 0) + 1; };
+  const split = r => { const p = r.path.split('/').filter(Boolean).map(clean), t = p.findIndex(x => /^takeout$/i.test(x)); return { t, parts: t >= 0 ? p.slice(t + 1) : p, full: p }; };
   // Folder names follow the account's language. A top folder that holds "<words> 2023/photo.jpg" is Google Photos whatever it is called.
-  const inTakeout = r => { const p = r.path.split('/').filter(Boolean).map(clean), t = p.findIndex(x => /^takeout$/i.test(x)); return t < 0 ? null : p.slice(t + 1); };
-  const photoTops = new Set();
-  for (const r of raw) { const p = inTakeout(r); if (p && p.length >= 3 && !DRIVE_DIR.test(p[0]) && /\D(19|20)\d\d$/.test(p[1]) && (IMG.test(p[2]) || VID.test(p[2]))) photoTops.add(p[0]); }
+  const photoTops = new Set(), carDirs = new Set();
   for (const r of raw) {
-    if (BIN_DIR.test(r.path)) continue; // files this tool already set aside
-    let parts = r.path.split('/').filter(Boolean).map(clean);
-    const t = parts.findIndex(p => /^takeout$/i.test(p));
-    if (t >= 0) parts = parts.slice(t + 1);
-    if (!parts.length) continue;
-    const name = parts[parts.length - 1], dirs = parts.slice(0, -1);
-    if (/^(\.ds_store|thumbs\.db|desktop\.ini)$/i.test(name) || name.startsWith('._') || !r.size) continue;
-    const pi = dirs.findIndex((p, i) => PHOTOS_DIR.test(p) || (t >= 0 && i === 0 && photoTops.has(p))), di = dirs.findIndex(p => DRIVE_DIR.test(p));
-    let service;
-    if (di >= 0 && (pi < 0 || di < pi)) { service = 'drive'; parts = parts.slice(di); }
-    else if (pi >= 0) { service = 'photos'; parts = parts.slice(pi); }
-    else if (dirs.some(p => YEAR_DIR.test(p))) service = 'photos';
-    else if (t >= 0) { if (dirs.length) skipped.set(dirs[0], (skipped.get(dirs[0]) || 0) + 1); continue; }
-    else service = 'files';
-    const id = parts.join('/');
-    // Same path twice means two exports (or a ZIP and its unpacked folder), never two copies in the account.
-    if (seen.has(id)) { repeats++; continue; }
-    seen.set(id, 1);
-    out.push({ id, name, dir: parts.slice(0, -1).join('/'), folder: parts[parts.length - 2] || '', service, path: r.path, size: r.size, stamp: r.stamp, src: r.src });
+    const { t, parts: p } = split(r);
+    if (t >= 0 && p.length >= 3 && !DRIVE_DIR.test(p[0]) && /\D(19|20)\d\d$/.test(p[1]) && (IMG.test(p[2]) || VID.test(p[2]))) photoTops.add(p[0]);
+    if (t < 0 && /\.json$/i.test(p[p.length - 1])) carDirs.add(p.slice(0, -1).join('/'));
   }
-  return { entries: out, skipped, repeats };
+  for (const r of raw) {
+    if (BIN_DIR.test(r.path)) { leave('bin'); continue; } // files this tool already set aside
+    let { t, parts, full } = split(r);
+    if (!parts.length) continue;
+    const name = parts[parts.length - 1], dirs = parts.slice(0, -1), disk = r.src.lho === undefined;
+    if (/^(\.ds_store|\.localized|thumbs\.db|desktop\.ini|icon\r?)$/i.test(name) || name.startsWith('._')) { leave('system'); continue; }
+    if (dirs.some(d => INTERNAL.test(d))) { leave('internal'); continue; }
+    if (dirs.some(d => PACKAGE.test(d))) { leave('package'); continue; }
+    if (!r.size) { leave('empty'); continue; }
+    let service = 'files';
+    if (t >= 0) { // a Takeout export
+      const pi = dirs.findIndex((p, i) => PHOTOS_DIR.test(p) || YEAR_DIR.test(p) || (i === 0 && photoTops.has(p)));
+      if (dirs.length && DRIVE_DIR.test(dirs[0])) service = 'drive';
+      else if (pi >= 0) { service = 'photos'; parts = parts.slice(pi); }
+      else if (!dirs.length || BOOKKEEPING.test(name)) { leave('takeout'); if (dirs.length) skipped.set(dirs[0], 1); continue; }
+    } else { // an ordinary folder, or a Takeout subfolder chosen on its own
+      const pi = dirs.findIndex(p => PHOTOS_DIR.test(p) || YEAR_DIR.test(p));
+      if (pi >= 0 && carDirs.has(dirs.join('/'))) { service = 'photos'; parts = parts.slice(pi); }
+    }
+    let id = parts.join('/'), dir = parts.slice(0, -1).join('/'), again = false;
+    if (seen.has(id)) {
+      // The same export path in two ZIPs, or in a ZIP and its unpacked folder, is one file in the account.
+      // Two places on disk are two files.
+      if (!disk || !seen.get(id)) { leave('repeat'); continue; }
+      id = full.join('/'); dir = full.slice(0, -1).join('/'); again = true;
+    }
+    seen.set(id, disk);
+    out.push({ id, name, dir, folder: parts[parts.length - 2] || '', service, again, path: r.path, size: r.size, stamp: r.stamp, src: r.src });
+  }
+  for (const e of out) if (e.service === 'files') skipped.delete(e.id.split('/')[0]);
+  return { entries: out, skipped, left };
 }
 // "IMG(1)-edited.jpg" -> what the file is called without Google's additions.
 function nameForms(name) {
@@ -732,7 +835,7 @@ function buildItems(entries, meta) {
     }
     if (!dirs.has(e.dir)) dirs.set(e.dir, { json: [], media: [] });
     const d = dirs.get(e.dir);
-    if (/\.json$/i.test(e.name)) d.json.push(e); else if (IMG.test(e.name) || VID.test(e.name)) d.media.push(e);
+    if (/\.json$/i.test(e.name)) d.json.push(e); else if (IMG.test(e.name) || VID.test(e.name)) d.media.push(e); else items.push(Object.assign(mk(e), { service: 'files' }));
   }
   function mk(e) { return { id: e.id, entry: e, name: e.name, service: e.service, folder: e.folder, dir: e.dir, size: e.size, extra: [], albums: [], edited: false,
     kind: IMG.test(e.name) ? 'image' : VID.test(e.name) ? 'video' : 'file', taken: 0, files: [e], title: e.name, fav: false }; }
@@ -749,7 +852,7 @@ function buildItems(entries, meta) {
       const it = mk(x.e);
       const m = x.car && meta.get(x.car.id);
       if (m) {
-        it.url = typeof m.url === 'string' ? m.url : ''; // identifies the photo, never opened
+        it.url = typeof m.url === 'string' && !x.e.again ? m.url : ''; // identifies the photo, never opened
         it.taken = Number(m.photoTakenTime?.timestamp) || 0; it.title = typeof m.title === 'string' && m.title ? m.title : it.name;
         it.fav = !!m.favorited; it.trashed = !!m.trashed;
         const o = m.googlePhotosOrigin || {}; it.shared = 'fromPartnerSharing' in o || 'fromSharedAlbum' in o;
@@ -811,7 +914,7 @@ function baseName(n) {
 const pixels = i => i.fp ? i.fp.w * i.fp.h_ : 0;
 // Which one to keep: best quality first, then the one that is filed, favourited, edited, and not named like a copy.
 function better(a, b) {
-  const s = i => [pixels(i), i.fp ? Math.round(Math.log2(i.size || 1) * 4) : 0, i.service === 'photos' ? 1 : 0, i.fav ? 1 : 0, i.edited ? 1 : 0,
+  const s = i => [pixels(i), i.fp ? Math.round(Math.log2(i.size || 1) * 4) : 0, i.service === 'photos' ? 2 : i.service === 'drive' ? 1 : 0, i.fav ? 1 : 0, i.edited ? 1 : 0,
     i.albums.length, baseName(i.name) === stemOf(i.name) ? 1 : 0, -i.dir.split('/').length, -i.name.length];
   const x = s(a), y = s(b);
   for (let k = 0; k < x.length; k++) if (x[k] !== y[k]) return y[k] - x[k];
@@ -890,14 +993,23 @@ async function similarGroups(items, seconds = 120) {
   }
   return out;
 }
-// Drive files called "Report", "Report (1)", "Copy of Report" whose contents differ.
-function versionGroups(items) {
+// Documents whose text and pictures match although the files differ, such as two exports of a copied Google Doc.
+function contentGroups(items) {
   const m = new Map();
-  for (const i of items) if (i.service !== 'photos' && i.kind !== 'image') {
-    const k = baseName(i.name).toLowerCase() + extOf(i.name).toLowerCase();
-    m.has(k) ? m.get(k).push(i) : m.set(k, [i]);
+  for (const i of items) if (i.text) m.has(i.text) ? m.get(i.text).push(i) : m.set(i.text, [i]);
+  return [...m.values()].filter(g => g.length > 1).map(g => g.sort(better));
+}
+// Files called "Report", "Report (1)", "Copy of Report" whose contents differ.
+function versionGroups(items) {
+  const l = items.filter(i => i.service !== 'photos' && i.kind !== 'image'), m = new Map(), ext = i => extOf(i.name).toLowerCase();
+  const plain = new Set(l.map(i => stemOf(i.name).toLowerCase() + ext(i)));
+  for (const i of l) {
+    let k = baseName(i.name).toLowerCase();
+    // "Report 2" or "Report-1" counts as a version only when there is also a plain "Report"; "Unit 1" and "Unit 2" alone do not.
+    const n = k.match(/^(.*\D)[ -]\d$/); if (n && plain.has(n[1].trim() + ext(i))) k = n[1].trim();
+    k += ext(i); m.has(k) ? m.get(k).push(i) : m.set(k, [i]);
   }
-  return [...m.values()].filter(g => g.length > 1 && g.some(i => baseName(i.name) !== stemOf(i.name)))
+  return [...m.values()].filter(g => g.length > 1 && new Set(g.map(i => i.name.toLowerCase())).size > 1)
     .map(g => g.sort((a, b) => b.size - a.size));
 }
 
@@ -907,7 +1019,7 @@ class Choices {
   constructor(groups) { // {exact, same, similar, versions}
     this.marks = new Set(); this.cls = new Map(); this.of = new Map(); this.groups = groups;
     for (const g of groups.exact) for (const i of g) this.cls.set(i.id, g);
-    for (const k of ['same', 'similar', 'versions']) for (const g of groups[k]) for (const i of g) for (const c of this.classOf(i))
+    for (const k of ['same', 'similar', 'content', 'versions']) for (const g of groups[k]) for (const i of g) for (const c of this.classOf(i))
       this.of.set(c.id, [...(this.of.get(c.id) || []), g]);
   }
   classOf(i) { return this.cls.get(i.id) || [i]; }
@@ -1016,10 +1128,10 @@ const cache = (() => {
   const req = async (mode, f) => { const d = await db; if (!d) return; return new Promise(r => { try { const q = f(d.transaction('r', mode).objectStore('r')); q.onsuccess = () => r(q.result); q.onerror = () => r(); } catch { r(); } }); };
   return { get: k => req('readonly', s => s.get(k)), put: (k, v) => req('readwrite', s => s.put(v, k)) };
 })();
-async function cached(op, e) {
-  const k = [op, 1, e.id, e.size, e.stamp].join('|'), hit = await cache.get(k);
-  if (hit) return hit;
-  const v = await pool.run(op, e.src); cache.put(k, v); return v;
+async function cached(op, e, arg) {
+  const k = [op, 2, e.id, e.size, e.stamp].join('|'), hit = await cache.get(k);
+  if (hit !== undefined) return hit;
+  const v = await pool.run(op, e.src, arg); cache.put(k, v); return v;
 }
 
 // ---------- Scan ----------
@@ -1042,12 +1154,12 @@ function nothingFound(files, raw, entries, skipped, flags) {
   if (flags.trashed + flags.shared) return `This only has photos that are in the trash or shared by other people, so there is nothing to compare. ${all}`;
   if (entries.some(e => e.service === 'photos')) return `This has photo details (such as .json files) but no photos or videos. They are probably in another part. ${all}`;
   if (skipped.size) return `This export has ${[...skipped.keys()].slice(0, 6).join(', ')}, but no Google Photos or Drive folder. If you exported those too, they are probably in another part. ${all} Otherwise, make a new export with Drive and Google Photos selected.`;
-  if (raw.length) return `${files.length === 1 ? '“' + files[0].file.name + '” has' : 'These files have'} no photos or Drive files inside, only: ${raw.slice(0, 4).map(r => r.path).join(', ')}. ${all}`;
+  if (raw.length) return `${files.length === 1 ? '“' + files[0].file.name + '” has' : 'These files have'} no files to compare inside, only: ${raw.slice(0, 4).map(r => r.path).join(', ')}. ${all}`;
   return `${files.length === 1 ? '“' + files[0].file.name + '” is' : 'These files are'} empty. Download the export from Takeout again.`;
 }
 const SCANHINT = 'Keep this tab open and in front. If you stop, the next scan picks up what was already checked.';
 async function scan(files) { // [{path, file}]
-  if (!files.length) return;
+  if (!files.length) { $('#error').textContent = 'The browser passed on no files from there. The folder may be empty, or the browser may not be allowed to read it. On a Mac, check System Settings, Privacy & Security, Files and Folders.'; $('#error').hidden = false; return; }
   $('#error').hidden = true; cancelled = false; show('scan'); $('#scanhint').textContent = SCANHINT;
   try {
     if (!globalThis.crypto?.subtle || !globalThis.OffscreenCanvas || !globalThis.DecompressionStream) throw new Error('This browser is missing something the scan needs. Open this page in an up-to-date Chrome or Edge.');
@@ -1060,13 +1172,13 @@ async function scan(files) { // [{path, file}]
       else raw.push({ path: f.path, size: f.file.size, stamp: 'm' + f.file.lastModified, src: { file: f.file } });
     }
     await each(zips, 2, 'Opening ZIP files', () => 1, async z => {
-      try { for (const e of await readZip(z.file)) raw.push(e); } catch (e) { throw e instanceof Cancel ? e : new Error(z.file.name + ': ' + e.message); }
+      try { for (const e of await readZip(z.file)) raw.push(e); } catch (e) { if (e instanceof Cancel || files.length === zips.length) throw e instanceof Cancel ? e : new Error(z.file.name + ': ' + e.message); notes.push(`${z.file.name} could not be opened, so its contents were not compared.`); }
     });
     const parts = new Map();
     for (const z of zips) { const m = z.file.name.match(/^(takeout-.+)-(\d{3})\b.*\.zip$/i); if (m) parts.set(m[1], [...(parts.get(m[1]) || []), +m[2]]); }
     for (const p of parts.values()) { const miss = []; for (let i = 1; i < Math.max(...p); i++) if (!p.includes(i)) miss.push(i); if (miss.length) notes.push(`Part ${miss.join(', ')} of this export was not included, so duplicates in it are not shown.`); }
 
-    const { entries, skipped, repeats } = classify(raw);
+    const { entries, skipped, left } = classify(raw);
     const jsons = entries.filter(e => e.service === 'photos' && /\.json$/i.test(e.name) && e.size < 2e6), meta = new Map();
     await each(jsons, 8, 'Reading photo details', () => 1, async j => { try { meta.set(j.id, JSON.parse(await (await toBlob(j.src)).text())); } catch {} });
     let { items, flags } = buildItems(entries, meta);
@@ -1083,13 +1195,18 @@ async function scan(files) { // [{path, file}]
     }
     let unread = 0;
     await each(need, pool.size, 'Comparing files', i => i.entry.size + 1e5, async i => { try { i.hash = await cached('hash', i.entry); } catch { unread++; } });
-    items = mergeAlbumCopies(items);
+    const beforeMerge = items.length; items = mergeAlbumCopies(items); const albumCopies = beforeMerge - items.length;
 
     const reps = new Map(), looks = [];
     for (const i of items) if (i.kind === 'image' && !NODECODE.test(i.name)) { const k = i.hash || i.id; reps.has(k) ? reps.get(k).push(i) : (reps.set(k, [i]), looks.push(k)); }
     let undecoded = 0;
-    await each(looks, pool.size, 'Looking at each photo', () => 1, async k => { const g = reps.get(k); try { const fp = await cached('fp', g[0].entry); g.forEach(i => i.fp = fp); } catch { undecoded += g.length; } });
+    await each(looks, pool.size, 'Looking at each photo', () => 1, async k => { const g = reps.get(k); try { const fp = await cached('fp', g[0].entry); g.forEach(i => { i.fp = fp; i.taken ||= fp.t; }); } catch { undecoded += g.length; } });
     undecoded += items.filter(i => i.kind === 'image' && NODECODE.test(i.name)).length;
+
+    const texts = new Map();
+    for (const i of items) if (TEXTDOC.test(i.name) && i.size >= 40 && i.size < 3e8) { const k = i.hash || i.id; texts.has(k) ? texts.get(k).push(i) : texts.set(k, [i]); }
+    let unreadDocs = 0;
+    await each([...texts.values()], pool.size, 'Reading documents', g => g[0].size + 1e5, async g => { try { const k = await cached('text', g[0].entry, extOf(g[0].name)); g.forEach(i => i.text = k); } catch { unreadDocs++; } });
 
     $('#stage').textContent = 'Matching similar photos'; $('#detail').textContent = ''; $('#bar').removeAttribute('value'); await tick();
     const exact = exactGroups(items), extra = new Set(exact.flatMap(g => g.slice(1).map(i => i.id)));
@@ -1098,9 +1215,10 @@ async function scan(files) { // [{path, file}]
     if (cancelled) throw new Cancel();
     const low = new Set(same.flatMap(g => g.slice(1).map(i => i.id)));
     const similar = await similarGroups(uniq.filter(i => !low.has(i.id)));
-    const versions = versionGroups(uniq);
+    const content = contentGroups(uniq), alike = new Set(content.flatMap(g => g.slice(1).map(i => i.id)));
+    const versions = versionGroups(uniq.filter(i => !alike.has(i.id)));
     const waste = g => g.slice(1).reduce((s, i) => s + i.size, 0);
-    G = { exact, same, similar, versions }; for (const k in G) G[k].sort((a, b) => waste(b) - waste(a));
+    G = { exact, same, similar, content, versions }; for (const k in G) G[k].sort((a, b) => waste(b) - waste(a));
     ITEMS = items; result = null;
     C = new Choices(G);
     const saved = store.get('marks');
@@ -1108,16 +1226,22 @@ async function scan(files) { // [{path, file}]
     for (const k in G) for (const g of G[k]) for (const i of g) if (saved[i.id] === 1) C.set([i], true);
     for (const k in G) for (const g of G[k]) for (const i of g) if (saved[i.id] === 2) C.set([i], true, true);
 
-    const nPh = items.filter(i => i.service === 'photos').length, nDr = items.length - nPh;
-    $('#scanned').textContent = `Checked ${nPh.toLocaleString()} photos and videos and ${plural(nDr, 'other file')}.`;
+    const inItems = items.reduce((s, i) => s + i.files.length, 0), out = raw.length - inItems;
+    $('#scanned').textContent = `Looked at ${plural(raw.length, 'file')}: ` + Object.entries(KINDS).map(([k, [, one]]) => [items.filter(i => category(i) === k).length, one]).filter(x => x[0]).map(x => plural(...x)).join(', ') + '.';
     if (flags.trashed) notes.push(`${plural(flags.trashed, 'item')} in the Google Photos trash left out. Trash still uses storage until you empty it.`);
     if (flags.shared) notes.push(`${plural(flags.shared, 'item')} shared by other people left out, because they don’t use your storage.`);
-    if (repeats) notes.push(`${plural(repeats, 'file')} appeared in more than one export. Each was counted once.`);
+    if (albumCopies) notes.push(`${plural(albumCopies, 'album copy').replace('copys', 'copies')} made by Takeout counted together with the original photo.`);
+    const WHY = { repeat: 'also in another export', package: 'inside apps, libraries or projects such as GarageBand, where removing a file would break them', internal: 'inside code or system folders', empty: 'empty', system: 'system files', takeout: 'Takeout’s own data files', bin: 'already in a “To delete” folder' };
+    const known = Object.values(left).reduce((a, b) => a + b, 0), rest = out - known - flags.trashed - flags.shared;
+    if (rest > 0) left.details = rest; WHY.details = 'Takeout photo details';
+    const why = Object.entries(WHY).filter(([k]) => left[k]).map(([k, t]) => `${left[k].toLocaleString()} ${t}`);
+    if (why.length) notes.push('Not compared: ' + why.join('; ') + '.');
     if (undecoded) notes.push(`${plural(undecoded, 'picture')} couldn’t be displayed (RAW, TIFF or damaged). Only identical copies of those are found.`);
-    if (unread) notes.push(`${plural(unread, 'file')} couldn’t be read and were not compared.`);
-    if (skipped.size) notes.push(`Not checked: ${[...skipped.keys()].join(', ')}.`);
+    if (unread) notes.push(`${plural(unread, 'file')} couldn’t be read, so duplicates among them are missed. If they are in iCloud, download them to this computer first.`);
+    if (unreadDocs) notes.push(`${plural(unreadDocs, 'document')} couldn’t be opened (protected or damaged). Only identical copies of those are found.`);
+    if (skipped.size) notes.push(`Takeout services not checked: ${[...skipped.keys()].join(', ')}.`);
     $('#notes').replaceChildren(...notes.map(n => h('li', {}, n)));
-    tab = Object.keys(G).find(k => G[k].length) || 'exact'; page = 1; show('review'); render();
+    kind = ''; tab = Object.keys(G).find(k => G[k].length) || 'exact'; page = 1; show('review'); render();
   } catch (e) {
     pool?.clear(); show('start');
     if (!(e instanceof Cancel)) { $('#error').textContent = e.message; $('#error').hidden = false; console.error(e); }
@@ -1125,13 +1249,15 @@ async function scan(files) { // [{path, file}]
 }
 
 // ---------- Review ----------
-let tab = 'exact', page = 1;
+let tab = 'exact', page = 1, kind = '';
+const KINDS = { photo: ['Photos', 'photo'], video: ['Videos', 'video'], document: ['Documents', 'document'], audio: ['Audio', 'audio file'], other: ['Other', 'other file'] };
 const PAGE = 25;
 const TABS = {
-  exact: ['Identical', 'The contents match exactly, so deleting the extra copies loses nothing. The extras are already marked for you.'],
+  exact: ['Identical', 'Files of any kind whose contents match exactly, whatever they are called, so deleting the extra copies loses nothing. The extras are already marked for you.'],
   same: ['Same photo, other version', 'The same picture saved again, usually resized or resent by WhatsApp. The best-quality one comes first. Nothing is marked until you choose. With screenshots and scanned pages, look closely: a small difference in the text can be missed.'],
   similar: ['Similar shots', 'Different photos that look alike and were taken within two minutes of each other. Look closely before you choose, because every one you delete is a different photo.'],
-  versions: ['File versions', 'Files with names like “Report” and “Report (1)” but different contents. They may hold different work, so open them before deleting.'],
+  content: ['Same document', 'Word, Excel, PowerPoint, OpenDocument and text files with the same text and pictures, and PDFs that differ only in their date and other hidden details. Layout and formatting of documents are not compared, so open them if that matters. Nothing is marked until you choose.'],
+  versions: ['File versions', 'Files with names like “Report”, “Report (1)” and “Report 2” but different contents. They may hold different work, so open them before deleting.'],
 };
 const thumbs = new Map();
 const watcher = new IntersectionObserver(es => { for (const e of es) if (e.isIntersecting) { watcher.unobserve(e.target); e.target.load(); } }, { rootMargin: '300px' });
@@ -1160,7 +1286,7 @@ async function preview(i) {
   } catch { body.replaceChildren('This file can’t be previewed here.'); }
   d.addEventListener('close', () => { body.replaceChildren(); if (url) setTimeout(() => URL.revokeObjectURL(url), 5000); }, { once: true });
 }
-const where = i => (i.service === 'photos' ? 'Google Photos' : i.service === 'drive' ? 'Drive' : 'Folder') + (i.service === 'photos' ? (i.albums.length ? ', album ' + i.albums.join(', ') : i.folder && !YEAR_DIR.test(i.folder) && !PHOTOS_DIR.test(i.folder) ? ', album ' + i.folder : '') : ': ' + (i.dir.split('/').slice(i.service === 'drive' ? 1 : 0).join(' / ') || (i.service === 'drive' ? 'My Drive' : 'top level')));
+const where = i => i.entry.again ? 'Folder: ' + i.entry.path.split('/').slice(0, -1).join(' / ') : (i.service === 'photos' ? 'Google Photos' : i.service === 'drive' ? 'Drive' : 'Folder') + (i.service === 'photos' ? (i.albums.length ? ', album ' + i.albums.join(', ') : i.folder && !YEAR_DIR.test(i.folder) && !PHOTOS_DIR.test(i.folder) ? ', album ' + i.folder : '') : ': ' + (i.dir.split('/').slice(i.service === 'drive' ? 1 : 0).join(' / ') || (i.service === 'drive' ? 'My Drive' : 'top level')));
 const facts = i => [fmt(i.size), i.fp && `${i.fp.w} × ${i.fp.h_}`, i.taken && new Date(i.taken * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: tab === 'similar' ? 'medium' : 'short' })].filter(Boolean).join(' · ');
 function card(i, k, redraw, sharp) {
   const set = k === 'exact' ? [i] : C.classOf(i), gone = set.every(c => C.marks.has(c.id));
@@ -1189,8 +1315,11 @@ function render() {
   totals(); $('#golist').hidden = tab === 'list';
   const out = $('#out');
   if (tab === 'list') return out.replaceChildren(...listView());
-  const gs = G[tab], [, blurb] = TABS[tab];
-  if (!gs.length) return out.replaceChildren(h('p', { className: 'blurb' }, 'None found.'));
+  const all = G[tab], [, blurb] = TABS[tab], count = k => all.filter(g => category(g[0]) === k).length;
+  const kinds = Object.keys(KINDS).filter(count); if (!kinds.includes(kind)) kind = '';
+  const gs = kind ? all.filter(g => category(g[0]) === kind) : all;
+  const chips = kinds.length > 1 ? h('div', { className: 'chips', role: 'group', 'aria-label': 'Show only' }, ...['', ...kinds].map(k => { const b = h('button', { type: 'button' }, `${k ? KINDS[k][0] : 'All'} ${(k ? count(k) : all.length).toLocaleString()}`); b.setAttribute('aria-pressed', kind === k); b.onclick = () => { kind = k; page = 1; render(); }; return b; })) : '';
+  if (!gs.length) return out.replaceChildren(h('p', { className: 'blurb' }, 'None found. The lines above show how many files were compared and what was left out.'));
   const bulk = h('div', { className: 'bulk' }), act = (label, on) => { const b = h('button', { type: 'button', className: 'btn quiet' }, label); b.onclick = () => {
     for (const g of gs) for (const i of on ? g.slice(1) : g) { const s = tab === 'exact' ? [i] : C.classOf(i); C.set(s, on); }
     remember(gs.flat().flatMap(i => tab === 'exact' ? [i] : C.classOf(i))); render(); }; bulk.append(b); };
@@ -1204,10 +1333,10 @@ function render() {
     bulk.append(b);
   }
   if (tab === 'similar') act('Keep only the best of each, mark the rest', true);
-  if (tab === 'exact' || tab === 'same') act(tab === 'same' ? 'Keep the best of each, mark the rest' : 'Mark all extra copies', true);
+  if (tab === 'exact' || tab === 'same' || tab === 'content') act(tab !== 'exact' ? 'Keep the best of each, mark the rest' : 'Mark all extra copies', true);
   act('Clear marks here', false);
   const more = gs.length > page * PAGE ? h('button', { type: 'button', className: 'btn', onclick: () => { page++; const y = scrollY; render(); scrollTo(0, y); } }, `Show more (${(gs.length - page * PAGE).toLocaleString()} left)`) : null;
-  out.replaceChildren(h('p', { className: 'blurb' }, blurb), bulk, ...gs.slice(0, page * PAGE).map(g => groupEl(g, tab)), ...(more ? [more] : []));
+  out.replaceChildren(h('p', { className: 'blurb' }, blurb), chips, bulk, ...gs.slice(0, page * PAGE).map(g => groupEl(g, tab)), ...(more ? [more] : []));
 }
 
 // ---------- Clean-up list ----------
