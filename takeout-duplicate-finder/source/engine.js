@@ -407,30 +407,69 @@ function filesToMove(all, marks) {
   for (const i of all) if (marks.has(i.id)) for (const f of i.files) if (!keep.has(f.path)) out.set(f.path, f);
   return [...out.values()];
 }
-async function dirAt(root, parts, create = false) { let d = root; for (const p of parts) d = await d.getDirectoryHandle(p, { create }); return d; }
-// The person may pick the scanned folder, one above it or one inside it. Finds how scanned paths map onto the picked folder.
+// Opens a child by name. Falls back to comparing names letter by letter, because accents can be stored in two ways.
+async function child(dir, name, isDir, create = false) {
+  const get = n => isDir ? dir.getDirectoryHandle(n, { create }) : dir.getFileHandle(n);
+  try { return await get(name); }
+  catch (e) {
+    if (e.name !== 'NotFoundError') throw e;
+    for await (const n of dir.keys()) if (n !== name && n.normalize('NFC') === name.normalize('NFC')) return get(n);
+    throw e;
+  }
+}
+async function dirAt(root, parts, create = false) { let d = root; for (const p of parts) d = await child(d, p, true, create); return d; }
+const sameFile = (f, e) => f.size === e.size && Math.abs(f.lastModified - Number(e.stamp.slice(1))) < 2000;
+// The person may pick the scanned folder, the one above it, or any folder inside it. Finds how scanned paths map onto the pick.
+// Returns { prefix } or { why: 'elsewhere' | 'changed' | 'denied' }.
 async function locate(root, entries) {
-  for (const e of entries.slice(0, 20)) {
-    const parts = e.path.split('/');
-    for (let cut = 0; cut < parts.length; cut++) {
+  let why = 'elsewhere';
+  const nfc = s => s.normalize('NFC'), tries = new Map(), add = (e, cut) => { const k = e.path.split('/').slice(0, cut).join('/'); const l = tries.get(k) || tries.set(k, []).get(k); if (l.length < 5) l.push(e); };
+  for (const e of entries) e.path.split('/').slice(0, -1).forEach((p, i) => { if (nfc(p) === nfc(root.name)) add(e, i + 1); });
+  for (const e of entries.slice(0, 20)) for (let c = 0; c < e.path.split('/').length; c++) add(e, c);
+  for (const [k, l] of tries) {
+    const prefix = k ? k.split('/') : [];
+    for (const e of l) {
       try {
-        const rel = parts.slice(cut), f = await (await (await dirAt(root, rel.slice(0, -1))).getFileHandle(rel[rel.length - 1])).getFile();
-        if (f.size === e.size && 'm' + f.lastModified === e.stamp) return parts.slice(0, cut);
-      } catch {}
+        const rel = e.path.split('/').slice(prefix.length), f = await (await child(await dirAt(root, rel.slice(0, -1)), rel[rel.length - 1], false)).getFile();
+        if (sameFile(f, e)) return { prefix };
+        if (why === 'elsewhere' && rel.length > 1) why = 'changed';
+      } catch (err) { if (/NotAllowed|NotReadable|Security/.test(err.name)) why = 'denied'; }
     }
   }
-  return null;
+  return { why };
 }
 // Moves one file to the same relative place under `bin`. The original is removed only once its copy is complete.
 async function moveFile(root, bin, e, prefix) {
   const parts = e.path.split('/');
-  if (prefix.some((p, i) => parts[i] !== p)) throw new Error('outside the chosen folder');
-  const rel = parts.slice(prefix.length), name = rel.pop(), from = await dirAt(root, rel), h = await from.getFileHandle(name), f = await h.getFile();
-  if (f.size !== e.size || 'm' + f.lastModified !== e.stamp) throw new Error('changed since the scan');
+  const rel = parts.slice(prefix.length), name = rel.pop(), from = await dirAt(root, rel), h = await child(from, name, false), f = await h.getFile();
+  if (!sameFile(f, e)) throw new Error('changed since the scan');
   const to = await dirAt(bin, rel, true), out = await to.getFileHandle(name, { create: true });
   try {
     await f.stream().pipeTo(await out.createWritable());
     if ((await out.getFile()).size !== f.size) throw new Error('copy incomplete');
   } catch (err) { await to.removeEntry(name).catch(() => {}); throw err; }
-  await from.removeEntry(name);
+  await from.removeEntry(h.name);
+}
+
+// A script that does the same move from Terminal, for folders the browser may not change. Never overwrites, and skips files whose size changed.
+function moveScript(entries, bin, home) {
+  const q = s => "'" + s.replace(/'/g, "'\\''") + "'";
+  return `#!/bin/bash
+# Moves the files marked in the duplicate finder into one folder. It deletes nothing.
+cd -- "\${1:-${home ? '$HOME/' + home : ''}}" || exit 1
+bin=${q(bin)}
+moved=0; stayed=0
+if stat -f%z . >/dev/null 2>&1; then size() { stat -f%z "$1"; }; else size() { stat -c%s "$1"; }; fi
+m() {
+  if [ ! -f "$1" ]; then echo "Not found: $1"; stayed=$((stayed+1)); return; fi
+  if [ "$(size "$1")" != "$2" ]; then echo "Changed since the scan: $1"; stayed=$((stayed+1)); return; fi
+  mkdir -p "$bin/$(dirname "$1")" && mv -n "$1" "$bin/$1"
+  if [ ! -e "$1" ] && [ -f "$bin/$1" ]; then moved=$((moved+1)); else echo "Could not move: $1"; stayed=$((stayed+1)); fi
+}
+${entries.map(e => `m ${q('./' + e.path.split('/').slice(1).join('/'))} ${e.size}`).join('\n')}
+echo
+echo "Moved $moved files into: $PWD/$bin"
+if [ "$stayed" -gt 0 ]; then echo "$stayed files stayed where they were."; fi
+if [ "$moved" -gt 0 ] && command -v open >/dev/null 2>&1; then open "$bin"; fi
+`;
 }

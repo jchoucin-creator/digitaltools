@@ -38,7 +38,8 @@ li.warn{grid-column:1/-1;margin:0}.warn,.meta span.warn{color:var(--del);font-we
 .mark{border:1px solid var(--line);background:transparent;color:var(--ink);border-radius:6px;padding:.45rem;cursor:pointer}
 .gone .mark{background:var(--delbg);color:var(--del);border-color:var(--del);font-weight:600}.gone .pic img{opacity:.4}.gone strong{text-decoration:line-through}
 .todo{list-style:none;padding:0;margin:12px 0}.todo li{display:flex;gap:14px;align-items:center;background:var(--card);margin:0;padding:10px 14px;border-bottom:1px solid var(--line)}
-.todo .pic{width:84px;flex:none}.result{background:var(--card);border-left:4px solid var(--go);padding:10px 16px;margin:12px 0;overflow-wrap:anywhere}
+.todo .pic{width:84px;flex:none}.line{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:8px 0}code{background:var(--pic);padding:.4rem .6rem;border-radius:6px;font:.9rem ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+.result{background:var(--card);border-left:4px solid var(--go);padding:10px 16px;margin:12px 0;overflow-wrap:anywhere}
 #foot{position:fixed;inset:auto 0 0;background:var(--card);border-top:1px solid var(--line)}#foot div{max-width:1080px;margin:0 auto;padding:12px 20px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
 #toast{position:fixed;bottom:84px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:8px;width:max-content;max-width:90vw}
 dialog{border:0;border-radius:10px;background:var(--card);color:var(--ink);max-width:94vw;max-height:94vh;padding:14px}dialog::backdrop{background:rgb(0 0 0/.7)}
@@ -499,32 +500,71 @@ function filesToMove(all, marks) {
   for (const i of all) if (marks.has(i.id)) for (const f of i.files) if (!keep.has(f.path)) out.set(f.path, f);
   return [...out.values()];
 }
-async function dirAt(root, parts, create = false) { let d = root; for (const p of parts) d = await d.getDirectoryHandle(p, { create }); return d; }
-// The person may pick the scanned folder, one above it or one inside it. Finds how scanned paths map onto the picked folder.
+// Opens a child by name. Falls back to comparing names letter by letter, because accents can be stored in two ways.
+async function child(dir, name, isDir, create = false) {
+  const get = n => isDir ? dir.getDirectoryHandle(n, { create }) : dir.getFileHandle(n);
+  try { return await get(name); }
+  catch (e) {
+    if (e.name !== 'NotFoundError') throw e;
+    for await (const n of dir.keys()) if (n !== name && n.normalize('NFC') === name.normalize('NFC')) return get(n);
+    throw e;
+  }
+}
+async function dirAt(root, parts, create = false) { let d = root; for (const p of parts) d = await child(d, p, true, create); return d; }
+const sameFile = (f, e) => f.size === e.size && Math.abs(f.lastModified - Number(e.stamp.slice(1))) < 2000;
+// The person may pick the scanned folder, the one above it, or any folder inside it. Finds how scanned paths map onto the pick.
+// Returns { prefix } or { why: 'elsewhere' | 'changed' | 'denied' }.
 async function locate(root, entries) {
-  for (const e of entries.slice(0, 20)) {
-    const parts = e.path.split('/');
-    for (let cut = 0; cut < parts.length; cut++) {
+  let why = 'elsewhere';
+  const nfc = s => s.normalize('NFC'), tries = new Map(), add = (e, cut) => { const k = e.path.split('/').slice(0, cut).join('/'); const l = tries.get(k) || tries.set(k, []).get(k); if (l.length < 5) l.push(e); };
+  for (const e of entries) e.path.split('/').slice(0, -1).forEach((p, i) => { if (nfc(p) === nfc(root.name)) add(e, i + 1); });
+  for (const e of entries.slice(0, 20)) for (let c = 0; c < e.path.split('/').length; c++) add(e, c);
+  for (const [k, l] of tries) {
+    const prefix = k ? k.split('/') : [];
+    for (const e of l) {
       try {
-        const rel = parts.slice(cut), f = await (await (await dirAt(root, rel.slice(0, -1))).getFileHandle(rel[rel.length - 1])).getFile();
-        if (f.size === e.size && 'm' + f.lastModified === e.stamp) return parts.slice(0, cut);
-      } catch {}
+        const rel = e.path.split('/').slice(prefix.length), f = await (await child(await dirAt(root, rel.slice(0, -1)), rel[rel.length - 1], false)).getFile();
+        if (sameFile(f, e)) return { prefix };
+        if (why === 'elsewhere' && rel.length > 1) why = 'changed';
+      } catch (err) { if (/NotAllowed|NotReadable|Security/.test(err.name)) why = 'denied'; }
     }
   }
-  return null;
+  return { why };
 }
 // Moves one file to the same relative place under `bin`. The original is removed only once its copy is complete.
 async function moveFile(root, bin, e, prefix) {
   const parts = e.path.split('/');
-  if (prefix.some((p, i) => parts[i] !== p)) throw new Error('outside the chosen folder');
-  const rel = parts.slice(prefix.length), name = rel.pop(), from = await dirAt(root, rel), h = await from.getFileHandle(name), f = await h.getFile();
-  if (f.size !== e.size || 'm' + f.lastModified !== e.stamp) throw new Error('changed since the scan');
+  const rel = parts.slice(prefix.length), name = rel.pop(), from = await dirAt(root, rel), h = await child(from, name, false), f = await h.getFile();
+  if (!sameFile(f, e)) throw new Error('changed since the scan');
   const to = await dirAt(bin, rel, true), out = await to.getFileHandle(name, { create: true });
   try {
     await f.stream().pipeTo(await out.createWritable());
     if ((await out.getFile()).size !== f.size) throw new Error('copy incomplete');
   } catch (err) { await to.removeEntry(name).catch(() => {}); throw err; }
-  await from.removeEntry(name);
+  await from.removeEntry(h.name);
+}
+
+// A script that does the same move from Terminal, for folders the browser may not change. Never overwrites, and skips files whose size changed.
+function moveScript(entries, bin, home) {
+  const q = s => "'" + s.replace(/'/g, "'\\''") + "'";
+  return `#!/bin/bash
+# Moves the files marked in the duplicate finder into one folder. It deletes nothing.
+cd -- "\${1:-${home ? '$HOME/' + home : ''}}" || exit 1
+bin=${q(bin)}
+moved=0; stayed=0
+if stat -f%z . >/dev/null 2>&1; then size() { stat -f%z "$1"; }; else size() { stat -c%s "$1"; }; fi
+m() {
+  if [ ! -f "$1" ]; then echo "Not found: $1"; stayed=$((stayed+1)); return; fi
+  if [ "$(size "$1")" != "$2" ]; then echo "Changed since the scan: $1"; stayed=$((stayed+1)); return; fi
+  mkdir -p "$bin/$(dirname "$1")" && mv -n "$1" "$bin/$1"
+  if [ ! -e "$1" ] && [ -f "$bin/$1" ]; then moved=$((moved+1)); else echo "Could not move: $1"; stayed=$((stayed+1)); fi
+}
+${entries.map(e => `m ${q('./' + e.path.split('/').slice(1).join('/'))} ${e.size}`).join('\n')}
+echo
+echo "Moved $moved files into: $PWD/$bin"
+if [ "$stayed" -gt 0 ]; then echo "$stayed files stayed where they were."; fi
+if [ "$moved" -gt 0 ] && command -v open >/dev/null 2>&1; then open "$bin"; fi
+`;
 }
 // Hashing and picture decoding. Runs inside workers, or in the page itself where workers are blocked.
 let heif;
@@ -1048,32 +1088,71 @@ function filesToMove(all, marks) {
   for (const i of all) if (marks.has(i.id)) for (const f of i.files) if (!keep.has(f.path)) out.set(f.path, f);
   return [...out.values()];
 }
-async function dirAt(root, parts, create = false) { let d = root; for (const p of parts) d = await d.getDirectoryHandle(p, { create }); return d; }
-// The person may pick the scanned folder, one above it or one inside it. Finds how scanned paths map onto the picked folder.
+// Opens a child by name. Falls back to comparing names letter by letter, because accents can be stored in two ways.
+async function child(dir, name, isDir, create = false) {
+  const get = n => isDir ? dir.getDirectoryHandle(n, { create }) : dir.getFileHandle(n);
+  try { return await get(name); }
+  catch (e) {
+    if (e.name !== 'NotFoundError') throw e;
+    for await (const n of dir.keys()) if (n !== name && n.normalize('NFC') === name.normalize('NFC')) return get(n);
+    throw e;
+  }
+}
+async function dirAt(root, parts, create = false) { let d = root; for (const p of parts) d = await child(d, p, true, create); return d; }
+const sameFile = (f, e) => f.size === e.size && Math.abs(f.lastModified - Number(e.stamp.slice(1))) < 2000;
+// The person may pick the scanned folder, the one above it, or any folder inside it. Finds how scanned paths map onto the pick.
+// Returns { prefix } or { why: 'elsewhere' | 'changed' | 'denied' }.
 async function locate(root, entries) {
-  for (const e of entries.slice(0, 20)) {
-    const parts = e.path.split('/');
-    for (let cut = 0; cut < parts.length; cut++) {
+  let why = 'elsewhere';
+  const nfc = s => s.normalize('NFC'), tries = new Map(), add = (e, cut) => { const k = e.path.split('/').slice(0, cut).join('/'); const l = tries.get(k) || tries.set(k, []).get(k); if (l.length < 5) l.push(e); };
+  for (const e of entries) e.path.split('/').slice(0, -1).forEach((p, i) => { if (nfc(p) === nfc(root.name)) add(e, i + 1); });
+  for (const e of entries.slice(0, 20)) for (let c = 0; c < e.path.split('/').length; c++) add(e, c);
+  for (const [k, l] of tries) {
+    const prefix = k ? k.split('/') : [];
+    for (const e of l) {
       try {
-        const rel = parts.slice(cut), f = await (await (await dirAt(root, rel.slice(0, -1))).getFileHandle(rel[rel.length - 1])).getFile();
-        if (f.size === e.size && 'm' + f.lastModified === e.stamp) return parts.slice(0, cut);
-      } catch {}
+        const rel = e.path.split('/').slice(prefix.length), f = await (await child(await dirAt(root, rel.slice(0, -1)), rel[rel.length - 1], false)).getFile();
+        if (sameFile(f, e)) return { prefix };
+        if (why === 'elsewhere' && rel.length > 1) why = 'changed';
+      } catch (err) { if (/NotAllowed|NotReadable|Security/.test(err.name)) why = 'denied'; }
     }
   }
-  return null;
+  return { why };
 }
 // Moves one file to the same relative place under `bin`. The original is removed only once its copy is complete.
 async function moveFile(root, bin, e, prefix) {
   const parts = e.path.split('/');
-  if (prefix.some((p, i) => parts[i] !== p)) throw new Error('outside the chosen folder');
-  const rel = parts.slice(prefix.length), name = rel.pop(), from = await dirAt(root, rel), h = await from.getFileHandle(name), f = await h.getFile();
-  if (f.size !== e.size || 'm' + f.lastModified !== e.stamp) throw new Error('changed since the scan');
+  const rel = parts.slice(prefix.length), name = rel.pop(), from = await dirAt(root, rel), h = await child(from, name, false), f = await h.getFile();
+  if (!sameFile(f, e)) throw new Error('changed since the scan');
   const to = await dirAt(bin, rel, true), out = await to.getFileHandle(name, { create: true });
   try {
     await f.stream().pipeTo(await out.createWritable());
     if ((await out.getFile()).size !== f.size) throw new Error('copy incomplete');
   } catch (err) { await to.removeEntry(name).catch(() => {}); throw err; }
-  await from.removeEntry(name);
+  await from.removeEntry(h.name);
+}
+
+// A script that does the same move from Terminal, for folders the browser may not change. Never overwrites, and skips files whose size changed.
+function moveScript(entries, bin, home) {
+  const q = s => "'" + s.replace(/'/g, "'\\''") + "'";
+  return `#!/bin/bash
+# Moves the files marked in the duplicate finder into one folder. It deletes nothing.
+cd -- "\${1:-${home ? '$HOME/' + home : ''}}" || exit 1
+bin=${q(bin)}
+moved=0; stayed=0
+if stat -f%z . >/dev/null 2>&1; then size() { stat -f%z "$1"; }; else size() { stat -c%s "$1"; }; fi
+m() {
+  if [ ! -f "$1" ]; then echo "Not found: $1"; stayed=$((stayed+1)); return; fi
+  if [ "$(size "$1")" != "$2" ]; then echo "Changed since the scan: $1"; stayed=$((stayed+1)); return; fi
+  mkdir -p "$bin/$(dirname "$1")" && mv -n "$1" "$bin/$1"
+  if [ ! -e "$1" ] && [ -f "$bin/$1" ]; then moved=$((moved+1)); else echo "Could not move: $1"; stayed=$((stayed+1)); fi
+}
+${entries.map(e => `m ${q('./' + e.path.split('/').slice(1).join('/'))} ${e.size}`).join('\n')}
+echo
+echo "Moved $moved files into: $PWD/$bin"
+if [ "$stayed" -gt 0 ]; then echo "$stayed files stayed where they were."; fi
+if [ "$moved" -gt 0 ] && command -v open >/dev/null 2>&1; then open "$bin"; fi
+`;
 }
 const $ = s => document.querySelector(s);
 function h(tag, props = {}, ...kids) {
@@ -1347,15 +1426,22 @@ function listView() {
   if (result) out.push(h('div', { className: 'result', role: 'status' }, ...result.map(t => h('p', {}, t))));
   if (!m.length) return [...out, h('p', { className: 'blurb' }, 'Nothing is marked. Mark items in the other tabs and they will appear here.')];
   const files = filesToMove(ITEMS, C.marks), zipped = files.some(f => f.src.lho !== undefined), able = !!window.showDirectoryPicker;
-  const go = h('button', { type: 'button', className: 'btn main', disabled: zipped || !able, onclick: () => setAside(files) }, 'Move marked files to one folder');
+  // Chrome never lets a page change these folders themselves, only folders inside them.
+  const top = files[0]?.path.split('/')[0] || '', guarded = /^(Desktop|Documents|Downloads)$/.test(top) ? top : '', windows = /Win/.test(navigator.platform);
+  const direct = h('button', { type: 'button', className: guarded ? 'btn' : 'btn main', disabled: zipped || !able, onclick: () => setAside(files) }, guarded ? 'Choose a folder inside it' : 'Move marked files to one folder');
+  const script = !zipped && !windows && (guarded || !able) ? h('button', { type: 'button', className: 'btn main', onclick: () => useTerminal(files, guarded) }, 'Move marked files with Terminal') : null;
   const csv = h('button', { type: 'button', className: 'btn', onclick: () => {
     const q = v => { v = String(v ?? ''); if (/^[=+\-@\t\r]/.test(v)) v = "'" + v; return '"' + v.replace(/"/g, '""') + '"'; };
     const rows = [['Delete', 'Folder', 'Size (bytes)', 'Kept instead'], ...m.map(i => [i.name, i.dir, i.size, kept(i)?.id || 'no copy kept'])];
     save('clean-up-list.csv', '\ufeff' + rows.map(r => r.map(q).join(',')).join('\r\n'), 'text/csv'); } }, 'Save as spreadsheet (CSV)');
+  const what = `${plural(files.length, 'file')} will go into a new “To delete” folder, including album copies and details files that belong to them. Then you put that one folder in the Trash.`;
   out.push(h('p', { className: 'blurb' }, zipped ? 'These files are inside ZIPs, and files can’t be taken out of a ZIP one by one. Unpack the ZIPs, choose “Scan something else”, then “Choose a folder”. Your marks are remembered.'
-    : !able ? 'This browser can’t move files. Open this page in Chrome or Edge on a computer and scan the same folder there.'
-    : `This moves ${plural(files.length, 'file')} into a new “To delete” folder inside the folder you scanned, including album copies and the details files that belong to them. Then you put that one folder in the Trash. You will be asked to choose the scanned folder again and allow changes.`),
-    h('p', { className: 'blurb' }, 'This clears your disk, not your Google account.'), h('div', { className: 'bulk' }, go, csv));
+    : guarded && windows ? `Browsers don’t let a page change files directly in ${guarded}, only in folders inside it. Choose one of those folders to move the marked files it holds, or scan that folder on its own. ${what}`
+    : guarded ? `${what} Browsers don’t let a page change files directly in ${guarded}, so use Terminal, which takes one pasted line. To avoid Terminal, choose a folder inside ${guarded}, and only the marked files in it are moved.`
+    : able ? `${what} You will be asked to choose the scanned folder again and allow changes.`
+    : script ? `${what} This browser can’t move files, so use Terminal, which takes one pasted line, or open this page in Chrome or Edge.`
+    : 'This browser can’t move files. Open this page in Chrome or Edge on a computer and scan the same folder there.'),
+    h('p', { className: 'blurb' }, 'This clears your disk, not your Google account.'), h('div', { className: 'bulk' }, ...[script, able || !script ? direct : null, csv].filter(Boolean)), h('div', { id: 'terminal', hidden: true }));
   const ul = h('ul', { className: 'todo' });
   let shown = 0;
   const more = h('button', { type: 'button', className: 'btn', onclick: () => add() }, 'Show more');
@@ -1366,19 +1452,36 @@ function listView() {
     more.hidden = shown >= m.length; };
   add(); out.push(ul, more); return out;
 }
+const stamp = () => { const d = new Date(), z = n => String(n).padStart(2, '0'); return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())} ${z(d.getHours())}.${z(d.getMinutes())}.${z(d.getSeconds())}`; };
+function useTerminal(files, home) {
+  const t = stamp(), name = `move-marked-${t.replace(/\D/g, '')}.sh`, line = `bash ~/Downloads/${name}` + (home ? '' : ' ');
+  save(name, moveScript(files, 'To delete ' + t, home), 'text/plain');
+  const copy = h('button', { type: 'button', className: 'btn', onclick: async () => { try { await navigator.clipboard.writeText(line); toast('Copied. Paste it in Terminal.'); } catch { getSelection().selectAllChildren(code); toast('Selected. Copy it with Cmd+C.'); } } }, 'Copy the line'), code = h('code', {}, line);
+  $('#terminal').hidden = false; $('#terminal').className = 'result';
+  $('#terminal').replaceChildren(h('p', {}, `A small file, ${name}, was saved to your Downloads folder. It holds the list of marked files.`), h('ol', {},
+    h('li', {}, 'Open Terminal: press Cmd+Space, type “Terminal” and press Return.'),
+    h('li', {}, 'Paste this line' + (home ? ' and press Return.' : ', drag the scanned folder from Finder onto the Terminal window, and press Return.'), h('div', { className: 'line' }, code, copy)),
+    h('li', {}, 'If your Mac asks whether Terminal may access the folder, allow it.'),
+    h('li', {}, 'Finder opens the “To delete” folder. Check it, put it in the Trash, then scan again here.')));
+}
 async function setAside(files) {
   if (moving) return;
   let root;
   try { root = await showDirectoryPicker({ id: 'takeout', mode: 'readwrite' }); }
   catch (e) { if (e.name !== 'AbortError') toast('The folder could not be opened here. Open this page directly in Chrome or Edge.'); return; }
   moving = true; cancelled = false; result = null; show('scan'); $('#scanhint').textContent = 'Keep this tab open. If you stop, files already moved stay in the “To delete” folder.';
-  const moved = new Set(), failed = []; let bin, name;
+  const moved = new Set(), failed = []; let bin, name, elsewhere = 0;
   try {
     $('#stage').textContent = 'Checking the folder'; $('#detail').textContent = '';
-    const prefix = await locate(root, files);
-    if (!prefix) { result = ['That doesn’t look like the folder you scanned, or its files have changed since. Nothing was moved. Choose the same folder you scanned.']; return; }
-    const d = new Date(), z = n => String(n).padStart(2, '0');
-    name = `To delete ${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())} ${z(d.getHours())}.${z(d.getMinutes())}.${z(d.getSeconds())}`;
+    const { prefix, why } = await locate(root, files), scanned = files[0].path.split('/')[0];
+    if (!prefix) {
+      result = ['Nothing was moved. ' + (why === 'changed' ? `The marked files in “${root.name}” have changed since the scan. Scan the folder again, then move them.`
+        : why === 'denied' ? `The browser wasn’t allowed to read “${root.name}”. On a Mac, check System Settings, Privacy & Security, Files and Folders.`
+        : `You chose “${root.name}”, but none of the marked files are in it. They are in: ${[...new Set(files.map(f => f.path.split('/').slice(0, -1).join(' / ')))].slice(0, 5).join('; ')}. ${/^(Desktop|Documents|Downloads)$/.test(scanned) ? `Choose one of those folders. Browsers can’t change files directly in ${scanned}, so for those use the other button.` : `Choose “${scanned}” or one of those folders.`}`)];
+      return;
+    }
+    const all = files.length; files = files.filter(f => prefix.every((p, i) => f.path.split('/')[i] === p)); elsewhere = all - files.length;
+    name = 'To delete ' + stamp();
     bin = await root.getDirectoryHandle(name, { create: true });
     await each(files, 2, 'Moving files', f => f.size + 1e5, async f => { try { await moveFile(root, bin, f, prefix); moved.add(f.path); } catch (e) { failed.push(f.path + ' (' + e.message + ')'); } });
   } catch (e) { if (!(e instanceof Cancel)) result = ['Something went wrong: ' + e.message]; }
@@ -1389,6 +1492,7 @@ async function setAside(files) {
       const gb = files.filter(f => moved.has(f.path)).reduce((s, f) => s + f.size, 0);
       result = [...(result || []), moved.size ? `Moved ${plural(moved.size, 'file')} (${fmt(gb)}) to “${name}”, inside “${root.name}”. Open it in Finder or File Explorer, check it, and put the whole folder in the Trash. The space is freed when you empty the Trash. The files keep their original folders, so you can drag any of them back.` : 'No files were moved.'];
       if (failed.length) result.push(`${plural(failed.length, 'file')} could not be moved and stayed where they were: ${failed.slice(0, 5).join('; ')}${failed.length > 5 ? '…' : ''}`);
+      if (elsewhere) result.push(`${plural(elsewhere, 'marked file')} outside “${root.name}” ${elsewhere === 1 ? 'is' : 'are'} still in the list below.`);
       forget(moved);
     }
     show('review'); tab = 'list'; render();

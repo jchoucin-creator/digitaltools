@@ -270,15 +270,22 @@ function listView() {
   if (result) out.push(h('div', { className: 'result', role: 'status' }, ...result.map(t => h('p', {}, t))));
   if (!m.length) return [...out, h('p', { className: 'blurb' }, 'Nothing is marked. Mark items in the other tabs and they will appear here.')];
   const files = filesToMove(ITEMS, C.marks), zipped = files.some(f => f.src.lho !== undefined), able = !!window.showDirectoryPicker;
-  const go = h('button', { type: 'button', className: 'btn main', disabled: zipped || !able, onclick: () => setAside(files) }, 'Move marked files to one folder');
+  // Chrome never lets a page change these folders themselves, only folders inside them.
+  const top = files[0]?.path.split('/')[0] || '', guarded = /^(Desktop|Documents|Downloads)$/.test(top) ? top : '', windows = /Win/.test(navigator.platform);
+  const direct = h('button', { type: 'button', className: guarded ? 'btn' : 'btn main', disabled: zipped || !able, onclick: () => setAside(files) }, guarded ? 'Choose a folder inside it' : 'Move marked files to one folder');
+  const script = !zipped && !windows && (guarded || !able) ? h('button', { type: 'button', className: 'btn main', onclick: () => useTerminal(files, guarded) }, 'Move marked files with Terminal') : null;
   const csv = h('button', { type: 'button', className: 'btn', onclick: () => {
     const q = v => { v = String(v ?? ''); if (/^[=+\-@\t\r]/.test(v)) v = "'" + v; return '"' + v.replace(/"/g, '""') + '"'; };
     const rows = [['Delete', 'Folder', 'Size (bytes)', 'Kept instead'], ...m.map(i => [i.name, i.dir, i.size, kept(i)?.id || 'no copy kept'])];
     save('clean-up-list.csv', '\ufeff' + rows.map(r => r.map(q).join(',')).join('\r\n'), 'text/csv'); } }, 'Save as spreadsheet (CSV)');
+  const what = `${plural(files.length, 'file')} will go into a new “To delete” folder, including album copies and details files that belong to them. Then you put that one folder in the Trash.`;
   out.push(h('p', { className: 'blurb' }, zipped ? 'These files are inside ZIPs, and files can’t be taken out of a ZIP one by one. Unpack the ZIPs, choose “Scan something else”, then “Choose a folder”. Your marks are remembered.'
-    : !able ? 'This browser can’t move files. Open this page in Chrome or Edge on a computer and scan the same folder there.'
-    : `This moves ${plural(files.length, 'file')} into a new “To delete” folder inside the folder you scanned, including album copies and the details files that belong to them. Then you put that one folder in the Trash. You will be asked to choose the scanned folder again and allow changes.`),
-    h('p', { className: 'blurb' }, 'This clears your disk, not your Google account.'), h('div', { className: 'bulk' }, go, csv));
+    : guarded && windows ? `Browsers don’t let a page change files directly in ${guarded}, only in folders inside it. Choose one of those folders to move the marked files it holds, or scan that folder on its own. ${what}`
+    : guarded ? `${what} Browsers don’t let a page change files directly in ${guarded}, so use Terminal, which takes one pasted line. To avoid Terminal, choose a folder inside ${guarded}, and only the marked files in it are moved.`
+    : able ? `${what} You will be asked to choose the scanned folder again and allow changes.`
+    : script ? `${what} This browser can’t move files, so use Terminal, which takes one pasted line, or open this page in Chrome or Edge.`
+    : 'This browser can’t move files. Open this page in Chrome or Edge on a computer and scan the same folder there.'),
+    h('p', { className: 'blurb' }, 'This clears your disk, not your Google account.'), h('div', { className: 'bulk' }, ...[script, able || !script ? direct : null, csv].filter(Boolean)), h('div', { id: 'terminal', hidden: true }));
   const ul = h('ul', { className: 'todo' });
   let shown = 0;
   const more = h('button', { type: 'button', className: 'btn', onclick: () => add() }, 'Show more');
@@ -289,19 +296,36 @@ function listView() {
     more.hidden = shown >= m.length; };
   add(); out.push(ul, more); return out;
 }
+const stamp = () => { const d = new Date(), z = n => String(n).padStart(2, '0'); return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())} ${z(d.getHours())}.${z(d.getMinutes())}.${z(d.getSeconds())}`; };
+function useTerminal(files, home) {
+  const t = stamp(), name = `move-marked-${t.replace(/\D/g, '')}.sh`, line = `bash ~/Downloads/${name}` + (home ? '' : ' ');
+  save(name, moveScript(files, 'To delete ' + t, home), 'text/plain');
+  const copy = h('button', { type: 'button', className: 'btn', onclick: async () => { try { await navigator.clipboard.writeText(line); toast('Copied. Paste it in Terminal.'); } catch { getSelection().selectAllChildren(code); toast('Selected. Copy it with Cmd+C.'); } } }, 'Copy the line'), code = h('code', {}, line);
+  $('#terminal').hidden = false; $('#terminal').className = 'result';
+  $('#terminal').replaceChildren(h('p', {}, `A small file, ${name}, was saved to your Downloads folder. It holds the list of marked files.`), h('ol', {},
+    h('li', {}, 'Open Terminal: press Cmd+Space, type “Terminal” and press Return.'),
+    h('li', {}, 'Paste this line' + (home ? ' and press Return.' : ', drag the scanned folder from Finder onto the Terminal window, and press Return.'), h('div', { className: 'line' }, code, copy)),
+    h('li', {}, 'If your Mac asks whether Terminal may access the folder, allow it.'),
+    h('li', {}, 'Finder opens the “To delete” folder. Check it, put it in the Trash, then scan again here.')));
+}
 async function setAside(files) {
   if (moving) return;
   let root;
   try { root = await showDirectoryPicker({ id: 'takeout', mode: 'readwrite' }); }
   catch (e) { if (e.name !== 'AbortError') toast('The folder could not be opened here. Open this page directly in Chrome or Edge.'); return; }
   moving = true; cancelled = false; result = null; show('scan'); $('#scanhint').textContent = 'Keep this tab open. If you stop, files already moved stay in the “To delete” folder.';
-  const moved = new Set(), failed = []; let bin, name;
+  const moved = new Set(), failed = []; let bin, name, elsewhere = 0;
   try {
     $('#stage').textContent = 'Checking the folder'; $('#detail').textContent = '';
-    const prefix = await locate(root, files);
-    if (!prefix) { result = ['That doesn’t look like the folder you scanned, or its files have changed since. Nothing was moved. Choose the same folder you scanned.']; return; }
-    const d = new Date(), z = n => String(n).padStart(2, '0');
-    name = `To delete ${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())} ${z(d.getHours())}.${z(d.getMinutes())}.${z(d.getSeconds())}`;
+    const { prefix, why } = await locate(root, files), scanned = files[0].path.split('/')[0];
+    if (!prefix) {
+      result = ['Nothing was moved. ' + (why === 'changed' ? `The marked files in “${root.name}” have changed since the scan. Scan the folder again, then move them.`
+        : why === 'denied' ? `The browser wasn’t allowed to read “${root.name}”. On a Mac, check System Settings, Privacy & Security, Files and Folders.`
+        : `You chose “${root.name}”, but none of the marked files are in it. They are in: ${[...new Set(files.map(f => f.path.split('/').slice(0, -1).join(' / ')))].slice(0, 5).join('; ')}. ${/^(Desktop|Documents|Downloads)$/.test(scanned) ? `Choose one of those folders. Browsers can’t change files directly in ${scanned}, so for those use the other button.` : `Choose “${scanned}” or one of those folders.`}`)];
+      return;
+    }
+    const all = files.length; files = files.filter(f => prefix.every((p, i) => f.path.split('/')[i] === p)); elsewhere = all - files.length;
+    name = 'To delete ' + stamp();
     bin = await root.getDirectoryHandle(name, { create: true });
     await each(files, 2, 'Moving files', f => f.size + 1e5, async f => { try { await moveFile(root, bin, f, prefix); moved.add(f.path); } catch (e) { failed.push(f.path + ' (' + e.message + ')'); } });
   } catch (e) { if (!(e instanceof Cancel)) result = ['Something went wrong: ' + e.message]; }
@@ -312,6 +336,7 @@ async function setAside(files) {
       const gb = files.filter(f => moved.has(f.path)).reduce((s, f) => s + f.size, 0);
       result = [...(result || []), moved.size ? `Moved ${plural(moved.size, 'file')} (${fmt(gb)}) to “${name}”, inside “${root.name}”. Open it in Finder or File Explorer, check it, and put the whole folder in the Trash. The space is freed when you empty the Trash. The files keep their original folders, so you can drag any of them back.` : 'No files were moved.'];
       if (failed.length) result.push(`${plural(failed.length, 'file')} could not be moved and stayed where they were: ${failed.slice(0, 5).join('; ')}${failed.length > 5 ? '…' : ''}`);
+      if (elsewhere) result.push(`${plural(elsewhere, 'marked file')} outside “${root.name}” ${elsewhere === 1 ? 'is' : 'are'} still in the list below.`);
       forget(moved);
     }
     show('review'); tab = 'list'; render();

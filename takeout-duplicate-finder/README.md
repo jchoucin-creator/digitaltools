@@ -11,7 +11,7 @@ For any folder, such as your Desktop, start at step 2 and choose that folder in 
 3. Unpack all the ZIP parts and choose the folder. You can also drop in the ZIPs without unpacking them, but then you can only review.
 4. Review what it found. **Mark all with lower resolution** keeps the sharpest picture of each group.
    You can also mark every picture in a group by hand, and the page tells you that no copy will be kept.
-5. In the clean-up list, **Move marked files to one folder** gathers them in a "To delete" folder inside the one you scanned. Check it and put it in the Trash.
+5. In the clean-up list, **Move marked files to one folder** gathers them in a "To delete" folder inside the one you scanned. Check it and put it in the Trash. Browsers can't change files directly in the Desktop, Documents or Downloads folders, so for those the page saves a small script and gives you one line to paste in Terminal.
 
 This clears your disk. It does not change your Google account.
 
