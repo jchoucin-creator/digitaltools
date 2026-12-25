@@ -58,7 +58,7 @@ async function cached(op, e) {
 }
 
 // ---------- Scan ----------
-let cancelled = false, G, C, notes, done = store.get('done');
+let cancelled = false, G, C, ITEMS, notes;
 class Cancel extends Error {}
 async function each(list, width, label, weight, fn) {
   const total = list.reduce((s, x) => s + weight(x), 0) || 1, t0 = Date.now();
@@ -80,9 +80,10 @@ function nothingFound(files, raw, entries, skipped, flags) {
   if (raw.length) return `${files.length === 1 ? '“' + files[0].file.name + '” has' : 'These files have'} no photos or Drive files inside, only: ${raw.slice(0, 4).map(r => r.path).join(', ')}. ${all}`;
   return `${files.length === 1 ? '“' + files[0].file.name + '” is' : 'These files are'} empty. Download the export from Takeout again.`;
 }
+const SCANHINT = 'Keep this tab open and in front. If you stop, the next scan picks up what was already checked.';
 async function scan(files) { // [{path, file}]
   if (!files.length) return;
-  $('#error').hidden = true; cancelled = false; show('scan');
+  $('#error').hidden = true; cancelled = false; show('scan'); $('#scanhint').textContent = SCANHINT;
   try {
     if (!globalThis.crypto?.subtle || !globalThis.OffscreenCanvas || !globalThis.DecompressionStream) throw new Error('This browser is missing something the scan needs. Open this page in an up-to-date Chrome or Edge.');
     pool ||= await startPool(); notes = [];
@@ -135,6 +136,7 @@ async function scan(files) { // [{path, file}]
     const versions = versionGroups(uniq);
     const waste = g => g.slice(1).reduce((s, i) => s + i.size, 0);
     G = { exact, same, similar, versions }; for (const k in G) G[k].sort((a, b) => waste(b) - waste(a));
+    ITEMS = items; result = null;
     C = new Choices(G);
     const saved = store.get('marks');
     for (const g of exact) for (const i of g.slice(1)) if (saved[i.id] !== 0) C.set([i], true);
@@ -162,7 +164,7 @@ const PAGE = 25;
 const TABS = {
   exact: ['Identical', 'The contents match exactly, so deleting the extra copies loses nothing. The extras are already marked for you.'],
   same: ['Same photo, other version', 'The same picture saved again, usually resized or resent by WhatsApp. The best-quality one comes first. Nothing is marked until you choose. With screenshots and scanned pages, look closely: a small difference in the text can be missed.'],
-  similar: ['Similar shots', 'Different photos that look alike and were taken within two minutes of each other. Look closely before you choose.'],
+  similar: ['Similar shots', 'Different photos that look alike and were taken within two minutes of each other. Look closely before you choose, because every one you delete is a different photo.'],
   versions: ['File versions', 'Files with names like “Report” and “Report (1)” but different contents. They may hold different work, so open them before deleting.'],
 };
 const thumbs = new Map();
@@ -194,17 +196,17 @@ async function preview(i) {
 }
 const where = i => (i.service === 'photos' ? 'Google Photos' : i.service === 'drive' ? 'Drive' : 'Folder') + (i.service === 'photos' ? (i.albums.length ? ', album ' + i.albums.join(', ') : i.folder && !YEAR_DIR.test(i.folder) && !PHOTOS_DIR.test(i.folder) ? ', album ' + i.folder : '') : ': ' + (i.dir.split('/').slice(i.service === 'drive' ? 1 : 0).join(' / ') || (i.service === 'drive' ? 'My Drive' : 'top level')));
 const facts = i => [fmt(i.size), i.fp && `${i.fp.w} × ${i.fp.h_}`, i.taken && new Date(i.taken * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: tab === 'similar' ? 'medium' : 'short' })].filter(Boolean).join(' · ');
-function card(i, k, redraw) {
+function card(i, k, redraw, sharp) {
   const set = k === 'exact' ? [i] : C.classOf(i), gone = set.every(c => C.marks.has(c.id));
   const b = h('button', { type: 'button', className: 'mark' }, gone ? 'Delete' : 'Keep'); b.setAttribute('aria-pressed', gone); b.setAttribute('aria-label', (gone ? 'Marked for deletion: ' : 'Keeping: ') + i.name);
   b.onclick = () => { if (!C.set(set, !gone)) return toast('At least one has to stay. Mark another one to keep first.'); remember(set); redraw(); };
-  const tags = [i.edited && 'has edits', i.fav && 'favourite', i.motion && 'with Live video', k !== 'exact' && set.length > 1 && `${set.length} identical copies`].filter(Boolean);
+  const tags = [sharp && 'highest resolution', i.edited && 'has edits', i.fav && 'favourite', i.motion && 'with Live video', k !== 'exact' && set.length > 1 && `${set.length} identical copies`].filter(Boolean);
   return h('li', { className: 'item' + (gone ? ' gone' : '') }, picture(i), h('div', { className: 'meta' }, h('strong', { title: i.id }, i.name), h('span', {}, facts(i)), h('span', {}, where(i)), tags.length ? h('span', { className: 'tags' }, tags.join(', ')) : null), b);
 }
 function remember(items) { const m = store.get('marks'); for (const i of items) m[i.id] = C.marks.has(i.id) ? 1 : 0; store.set('marks', m); }
 function groupEl(g, k) {
-  const ul = h('ul', { className: 'group' });
-  const draw = () => { ul.replaceChildren(...g.map(i => card(i, k, () => { draw(); totals(); }))); };
+  const ul = h('ul', { className: 'group' }), low = new Set(k === 'same' || k === 'similar' ? Choices.lower(g) : []);
+  const draw = () => { ul.replaceChildren(...g.map(i => card(i, k, () => { draw(); totals(); }, low.size > 0 && !low.has(i)))); };
   draw(); return ul;
 }
 const marked = () => { const m = new Map(); for (const k in G) for (const g of G[k]) for (const i of g) if (C.marks.has(i.id)) m.set(i.id, i); return [...m.values()]; };
@@ -224,6 +226,16 @@ function render() {
   const bulk = h('div', { className: 'bulk' }), act = (label, on) => { const b = h('button', { type: 'button', className: 'btn quiet' }, label); b.onclick = () => {
     for (const g of gs) for (const i of on ? g.slice(1) : g) { const s = tab === 'exact' ? [i] : C.classOf(i); C.set(s, on); }
     remember(gs.flat().flatMap(i => tab === 'exact' ? [i] : C.classOf(i))); render(); }; bulk.append(b); };
+  if (tab === 'same' || tab === 'similar') {
+    const b = h('button', { type: 'button', className: 'btn main' }, 'Mark all with lower resolution');
+    b.onclick = () => {
+      const low = gs.flatMap(g => Choices.lower(g)); let n = 0;
+      for (const i of low) { const s = C.classOf(i); if (C.set(s, true)) { n++; remember(s); } }
+      render(); toast(low.length ? `${plural(n, 'lower-resolution picture')} marked. The sharpest of each group stays.` : 'No group here has a picture with lower resolution than the others.');
+    };
+    bulk.append(b);
+  }
+  if (tab === 'similar') act('Keep only the best of each, mark the rest', true);
   if (tab === 'exact' || tab === 'same') act(tab === 'same' ? 'Keep the best of each, mark the rest' : 'Mark all extra copies', true);
   act('Clear marks here', false);
   const more = gs.length > page * PAGE ? h('button', { type: 'button', className: 'btn', onclick: () => { page++; const y = scrollY; render(); scrollTo(0, y); } }, `Show more (${(gs.length - page * PAGE).toLocaleString()} left)`) : null;
@@ -231,34 +243,70 @@ function render() {
 }
 
 // ---------- Clean-up list ----------
-const link = i => i.service === 'photos' ? i.url || 'https://photos.google.com/search/' + encodeURIComponent(i.title) : i.service === 'drive' ? 'https://drive.google.com/drive/search?q=' + encodeURIComponent(`title:"${baseName(i.name).replace(/"/g, '')}"`) : '';
 const kept = i => { const t = C.cls.get(i.id)?.find(c => !C.marks.has(c.id)); if (t) return t; for (const g of C.of.get(i.id) || []) for (const m of g) { const a = C.classOf(m).find(c => !C.marks.has(c.id)); if (a) return a; } };
+let result = null, moving = false;
 function listView() {
-  const m = marked(), out = [];
-  if (!m.length) return [h('p', { className: 'blurb' }, 'Nothing is marked yet. Mark items in the other tabs and they will appear here.')];
+  const m = marked().sort((a, b) => b.size - a.size), out = [];
+  if (result) out.push(h('div', { className: 'result', role: 'status' }, ...result.map(t => h('p', {}, t))));
+  if (!m.length) return [...out, h('p', { className: 'blurb' }, 'Nothing is marked. Mark items in the other tabs and they will appear here.')];
+  const files = filesToMove(ITEMS, C.marks), zipped = files.some(f => f.src.lho !== undefined), able = !!window.showDirectoryPicker;
+  const go = h('button', { type: 'button', className: 'btn main', disabled: zipped || !able, onclick: () => setAside(files) }, 'Move marked files to one folder');
   const csv = h('button', { type: 'button', className: 'btn', onclick: () => {
     const q = v => { v = String(v ?? ''); if (/^[=+\-@\t\r]/.test(v)) v = "'" + v; return '"' + v.replace(/"/g, '""') + '"'; };
-    const rows = [['Delete', 'Where', 'Size (bytes)', 'Link', 'Kept instead'], ...m.map(i => [i.name, where(i), i.size, link(i), kept(i)?.id])];
+    const rows = [['Delete', 'Folder', 'Size (bytes)', 'Kept instead'], ...m.map(i => [i.name, i.dir, i.size, kept(i)?.id])];
     save('clean-up-list.csv', '\ufeff' + rows.map(r => r.map(q).join(',')).join('\r\n'), 'text/csv'); } }, 'Save as spreadsheet (CSV)');
-  out.push(h('p', { className: 'blurb' }, 'Open each link, check it is the right one, and delete it in Google. Then tick it here. Your ticks are remembered on this computer. This page never deletes anything itself.'), h('div', { className: 'bulk' }, csv));
-  const sec = (title, note, list) => {
-    if (!list.length) return;
-    list.sort((a, b) => b.size - a.size);
-    out.push(h('h2', {}, title), h('p', { className: 'blurb' }, note));
-    const ul = h('ul', { className: 'todo' });
-    let shown = 0;
-    const add = () => { const next = list.slice(shown, shown += 100); ul.append(...next.map(i => {
-      const c = h('input', { type: 'checkbox', checked: !!done[i.id] }), k = kept(i), u = link(i);
-      c.setAttribute('aria-label', 'Deleted ' + i.name); c.onchange = () => { if (c.checked) done[i.id] = 1; else delete done[i.id]; store.set('done', done); };
-      return h('li', {}, c, picture(i), h('div', { className: 'meta' }, h('strong', { title: i.id }, i.name), h('span', {}, fmt(i.size) + ' · ' + where(i)), k ? h('span', {}, 'Keeping ' + k.name + ' (' + where(k) + ')') : null),
-        u ? h('a', { href: u, target: '_blank', rel: 'noreferrer', className: 'btn' }, i.service === 'photos' ? (i.url ? 'Open photo' : 'Search in Photos') : 'Find in Drive') : null); }));
-      more.hidden = shown >= list.length; };
-    const more = h('button', { type: 'button', className: 'btn', onclick: () => add() }, 'Show more'); add(); out.push(ul, more);
-  };
-  sec('Google Photos', 'Deleting a photo here also removes it from phones that sync with this account. Deleted photos stay in the trash and use storage until you empty it.', m.filter(i => i.service === 'photos'));
-  sec('Google Drive', 'The link searches Drive for the name, so you may see every copy. Check the folder before you delete, then empty the Drive trash.', m.filter(i => i.service === 'drive'));
-  sec('Other files', 'These came from a folder outside Takeout. Find them there by name.', m.filter(i => i.service === 'files'));
-  return out;
+  out.push(h('p', { className: 'blurb' }, zipped ? 'These files are inside ZIPs, and files can’t be taken out of a ZIP one by one. Unpack the ZIPs, choose “Scan something else”, then “Choose a folder”. Your marks are remembered.'
+    : !able ? 'This browser can’t move files. Open this page in Chrome or Edge on a computer and scan the same folder there.'
+    : `This moves ${plural(files.length, 'file')} into a new “To delete” folder inside the folder you scanned, including album copies and the details files that belong to them. Then you put that one folder in the Trash. You will be asked to choose the scanned folder again and allow changes.`),
+    h('p', { className: 'blurb' }, 'This clears your disk, not your Google account.'), h('div', { className: 'bulk' }, go, csv));
+  const ul = h('ul', { className: 'todo' });
+  let shown = 0;
+  const more = h('button', { type: 'button', className: 'btn', onclick: () => add() }, 'Show more');
+  const add = () => { const next = m.slice(shown, shown += 100); ul.append(...next.map(i => {
+    const k = kept(i), b = h('button', { type: 'button', className: 'btn quiet' }, 'Keep this');
+    b.setAttribute('aria-label', 'Keep ' + i.name); b.onclick = () => { C.set([i], false); remember([i]); result = null; const y = scrollY; render(); scrollTo(0, y); };
+    return h('li', {}, picture(i), h('div', { className: 'meta' }, h('strong', { title: i.id }, i.name), h('span', {}, fmt(i.size) + (i.fp ? ` · ${i.fp.w} × ${i.fp.h_}` : '') + ' · ' + where(i)), k ? h('span', {}, 'Keeping ' + k.name + (k.fp ? ` · ${k.fp.w} × ${k.fp.h_}` : '') + ' (' + where(k) + ')') : null), b); }));
+    more.hidden = shown >= m.length; };
+  add(); out.push(ul, more); return out;
+}
+async function setAside(files) {
+  if (moving) return;
+  let root;
+  try { root = await showDirectoryPicker({ id: 'takeout', mode: 'readwrite' }); }
+  catch (e) { if (e.name !== 'AbortError') toast('The folder could not be opened here. Open this page directly in Chrome or Edge.'); return; }
+  moving = true; cancelled = false; result = null; show('scan'); $('#scanhint').textContent = 'Keep this tab open. If you stop, files already moved stay in the “To delete” folder.';
+  const moved = new Set(), failed = []; let bin, name;
+  try {
+    $('#stage').textContent = 'Checking the folder'; $('#detail').textContent = '';
+    const prefix = await locate(root, files);
+    if (!prefix) { result = ['That doesn’t look like the folder you scanned, or its files have changed since. Nothing was moved. Choose the same folder you scanned.']; return; }
+    const d = new Date(), z = n => String(n).padStart(2, '0');
+    name = `To delete ${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())} ${z(d.getHours())}.${z(d.getMinutes())}.${z(d.getSeconds())}`;
+    bin = await root.getDirectoryHandle(name, { create: true });
+    await each(files, 2, 'Moving files', f => f.size + 1e5, async f => { try { await moveFile(root, bin, f, prefix); moved.add(f.path); } catch (e) { failed.push(f.path + ' (' + e.message + ')'); } });
+  } catch (e) { if (!(e instanceof Cancel)) result = ['Something went wrong: ' + e.message]; }
+  finally {
+    moving = false;
+    if (bin) {
+      if (!moved.size) await root.removeEntry(name, { recursive: true }).catch(() => {});
+      const gb = files.filter(f => moved.has(f.path)).reduce((s, f) => s + f.size, 0);
+      result = [...(result || []), moved.size ? `Moved ${plural(moved.size, 'file')} (${fmt(gb)}) to “${name}”, inside “${root.name}”. Open it in Finder or File Explorer, check it, and put the whole folder in the Trash. The space is freed when you empty the Trash. The files keep their original folders, so you can drag any of them back.` : 'No files were moved.'];
+      if (failed.length) result.push(`${plural(failed.length, 'file')} could not be moved and stayed where they were: ${failed.slice(0, 5).join('; ')}${failed.length > 5 ? '…' : ''}`);
+      forget(moved);
+    }
+    show('review'); tab = 'list'; render();
+  }
+}
+// Takes items whose main file has left the disk out of the results.
+function forget(moved) {
+  const marks = [...C.marks];
+  ITEMS = ITEMS.filter(i => !moved.has(i.entry.path));
+  for (const i of ITEMS) i.files = i.files.filter(f => !moved.has(f.path));
+  const left = new Set(ITEMS.map(i => i.id));
+  for (const k in G) G[k] = G[k].map(g => g.filter(i => left.has(i.id))).filter(g => g.length > 1);
+  C = new Choices(G);
+  const grouped = new Map(Object.values(G).flat(2).map(i => [i.id, i]));
+  for (const id of marks) if (grouped.has(id)) C.set([grouped.get(id)], true);
 }
 function save(name, text, type) { const u = URL.createObjectURL(new Blob([text], { type })), a = h('a', { href: u, download: name }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 1e4); }
 let toastT; function toast(t) { const e = $('#toast'); e.textContent = t; e.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => e.hidden = true, 4000); }
@@ -268,7 +316,7 @@ const fromInput = el => { const l = [...el.files].map(f => ({ path: f.webkitRela
 $('#zips').onchange = e => fromInput(e.target); $('#dir').onchange = e => fromInput(e.target);
 $('#pickzip').onclick = () => $('#zips').click(); $('#pickdir').onclick = () => $('#dir').click();
 $('#cancel').onclick = () => { cancelled = true; };
-$('#again').onclick = () => show('start'); $('#golist').onclick = () => { tab = 'list'; render(); scrollTo(0, 0); };
+$('#again').onclick = () => show('start'); $('#golist').onclick = () => { result = null; tab = 'list'; render(); scrollTo(0, 0); };
 $('#viewer-close').onclick = () => $('#viewer').close();
 addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('over'); });
 addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('over'); });

@@ -36,7 +36,7 @@ ul.group{list-style:none;margin:0 0 14px;padding:14px;background:var(--card);bor
 .mark{border:1px solid var(--line);background:transparent;color:var(--ink);border-radius:6px;padding:.45rem;cursor:pointer}
 .gone .mark{background:var(--delbg);color:var(--del);border-color:var(--del);font-weight:600}.gone .pic img{opacity:.4}.gone strong{text-decoration:line-through}
 .todo{list-style:none;padding:0;margin:12px 0}.todo li{display:flex;gap:14px;align-items:center;background:var(--card);margin:0;padding:10px 14px;border-bottom:1px solid var(--line)}
-.todo .pic{width:84px;flex:none}.todo input{width:20px;height:20px;flex:none;accent-color:var(--go)}.todo li:has(:checked){opacity:.55}
+.todo .pic{width:84px;flex:none}.result{background:var(--card);border-left:4px solid var(--go);padding:10px 16px;margin:12px 0;overflow-wrap:anywhere}
 #foot{position:fixed;inset:auto 0 0;background:var(--card);border-top:1px solid var(--line)}#foot div{max-width:1080px;margin:0 auto;padding:12px 20px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
 #toast{position:fixed;bottom:84px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:8px;width:max-content;max-width:90vw}
 dialog{border:0;border-radius:10px;background:var(--card);color:var(--ink);max-width:94vw;max-height:94vh;padding:14px}dialog::backdrop{background:rgb(0 0 0/.7)}
@@ -48,15 +48,15 @@ dialog{border:0;border-radius:10px;background:var(--card);color:var(--ink);max-w
 <main>
 <section id="start">
   <h1>Find duplicates in your Google Takeout export</h1>
-  <p>See which photos and Drive files are taking up space twice, choose what goes, and get a list of links to delete them in Google.</p>
+  <p>See which photos and Drive files are taking up space twice, choose what goes, and gather it in one folder to throw away.</p>
   <p id="error" role="alert" hidden></p>
   <div class="drop">
-    <p>Drop your Takeout ZIP files here, all parts together. There is no need to unpack them.</p>
+    <p>Drop your Takeout ZIP files here, all parts together. To clear duplicates from your disk, unpack the ZIPs first and choose the folder instead.</p>
     <button class="btn main" id="pickzip" type="button">Choose ZIP files</button>
     <button class="btn" id="pickdir" type="button">Choose a folder</button>
     <input type="file" id="zips" accept=".zip,.tgz" multiple hidden><input type="file" id="dir" webkitdirectory hidden>
   </div>
-  <p class="soft">Your files stay on this computer. This page has no network access and never deletes anything.</p>
+  <p class="soft">Your files stay on this computer. This page has no network access and never deletes anything. It only moves files if you tell it to.</p>
   <h2>If you don’t have an export yet</h2>
   <ol>
     <li>Open <a href="https://takeout.google.com" target="_blank" rel="noreferrer">Google Takeout</a>, deselect everything, then select <b>Drive</b> and <b>Google Photos</b>.</li>
@@ -66,7 +66,7 @@ dialog{border:0;border-radius:10px;background:var(--card);color:var(--ink);max-w
 </section>
 <section id="scan" hidden>
   <h1 id="stage" aria-live="polite">Starting</h1><progress id="bar" max="1"></progress><p id="detail" class="soft"></p>
-  <p class="soft">Keep this tab open and in front. If you stop, the next scan picks up what was already checked.</p>
+  <p class="soft" id="scanhint"></p>
   <button class="btn" id="cancel" type="button">Stop</button>
 </section>
 <section id="review" hidden>

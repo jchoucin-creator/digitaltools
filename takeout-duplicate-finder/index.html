@@ -36,7 +36,7 @@ ul.group{list-style:none;margin:0 0 14px;padding:14px;background:var(--card);bor
 .mark{border:1px solid var(--line);background:transparent;color:var(--ink);border-radius:6px;padding:.45rem;cursor:pointer}
 .gone .mark{background:var(--delbg);color:var(--del);border-color:var(--del);font-weight:600}.gone .pic img{opacity:.4}.gone strong{text-decoration:line-through}
 .todo{list-style:none;padding:0;margin:12px 0}.todo li{display:flex;gap:14px;align-items:center;background:var(--card);margin:0;padding:10px 14px;border-bottom:1px solid var(--line)}
-.todo .pic{width:84px;flex:none}.todo input{width:20px;height:20px;flex:none;accent-color:var(--go)}.todo li:has(:checked){opacity:.55}
+.todo .pic{width:84px;flex:none}.result{background:var(--card);border-left:4px solid var(--go);padding:10px 16px;margin:12px 0;overflow-wrap:anywhere}
 #foot{position:fixed;inset:auto 0 0;background:var(--card);border-top:1px solid var(--line)}#foot div{max-width:1080px;margin:0 auto;padding:12px 20px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
 #toast{position:fixed;bottom:84px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:8px;width:max-content;max-width:90vw}
 dialog{border:0;border-radius:10px;background:var(--card);color:var(--ink);max-width:94vw;max-height:94vh;padding:14px}dialog::backdrop{background:rgb(0 0 0/.7)}
@@ -48,15 +48,15 @@ dialog{border:0;border-radius:10px;background:var(--card);color:var(--ink);max-w
 <main>
 <section id="start">
   <h1>Find duplicates in your Google Takeout export</h1>
-  <p>See which photos and Drive files are taking up space twice, choose what goes, and get a list of links to delete them in Google.</p>
+  <p>See which photos and Drive files are taking up space twice, choose what goes, and gather it in one folder to throw away.</p>
   <p id="error" role="alert" hidden></p>
   <div class="drop">
-    <p>Drop your Takeout ZIP files here, all parts together. There is no need to unpack them.</p>
+    <p>Drop your Takeout ZIP files here, all parts together. To clear duplicates from your disk, unpack the ZIPs first and choose the folder instead.</p>
     <button class="btn main" id="pickzip" type="button">Choose ZIP files</button>
     <button class="btn" id="pickdir" type="button">Choose a folder</button>
     <input type="file" id="zips" accept=".zip,.tgz" multiple hidden><input type="file" id="dir" webkitdirectory hidden>
   </div>
-  <p class="soft">Your files stay on this computer. This page has no network access and never deletes anything.</p>
+  <p class="soft">Your files stay on this computer. This page has no network access and never deletes anything. It only moves files if you tell it to.</p>
   <h2>If you don’t have an export yet</h2>
   <ol>
     <li>Open <a href="https://takeout.google.com" target="_blank" rel="noreferrer">Google Takeout</a>, deselect everything, then select <b>Drive</b> and <b>Google Photos</b>.</li>
@@ -66,7 +66,7 @@ dialog{border:0;border-radius:10px;background:var(--card);color:var(--ink);max-w
 </section>
 <section id="scan" hidden>
   <h1 id="stage" aria-live="polite">Starting</h1><progress id="bar" max="1"></progress><p id="detail" class="soft"></p>
-  <p class="soft">Keep this tab open and in front. If you stop, the next scan picks up what was already checked.</p>
+  <p class="soft" id="scanhint"></p>
   <button class="btn" id="cancel" type="button">Stop</button>
 </section>
 <section id="review" hidden>
@@ -98,6 +98,7 @@ const PHOTOS_DIR = /^google (photos?|fotos?|kuvat|フォト|фото|fotoğrafla
 const DRIVE_DIR = /^(google )?drive$/i;
 const YEAR_DIR = /^(photos from|fotos de|fotos del|fotos des de|fotos von|fotos aus|foto del|foto dal|photos de|photos du|foto's uit|zdjęcia z) (18|19|20)\d\d$/i;
 const TRASH_DIR = /^(trash|bin|paperera|papelera|corbeille|papierkorb|cestino|prullenbak|lixeira|lixo)$/i;
+const BIN_DIR = /(^|\/)To delete \d{4}-\d\d-\d\d [^/]*\//;
 const clean = s => s.normalize('NFC').replace(/[\s\u00a0\u202f]+/g, ' ').trim();
 const extOf = n => { const i = n.lastIndexOf('.'); return i > 0 ? n.slice(i) : ''; };
 const stemOf = n => { const e = extOf(n); return e ? n.slice(0, -e.length) : n; };
@@ -192,6 +193,7 @@ function classify(raw) {
   const photoTops = new Set();
   for (const r of raw) { const p = inTakeout(r); if (p && p.length >= 3 && !DRIVE_DIR.test(p[0]) && /\D(19|20)\d\d$/.test(p[1]) && (IMG.test(p[2]) || VID.test(p[2]))) photoTops.add(p[0]); }
   for (const r of raw) {
+    if (BIN_DIR.test(r.path)) continue; // files this tool already set aside
     let parts = r.path.split('/').filter(Boolean).map(clean);
     const t = parts.findIndex(p => /^takeout$/i.test(p));
     if (t >= 0) parts = parts.slice(t + 1);
@@ -209,7 +211,7 @@ function classify(raw) {
     // Same path twice means two exports (or a ZIP and its unpacked folder), never two copies in the account.
     if (seen.has(id)) { repeats++; continue; }
     seen.set(id, 1);
-    out.push({ id, name, dir: parts.slice(0, -1).join('/'), folder: parts[parts.length - 2] || '', service, size: r.size, stamp: r.stamp, src: r.src });
+    out.push({ id, name, dir: parts.slice(0, -1).join('/'), folder: parts[parts.length - 2] || '', service, path: r.path, size: r.size, stamp: r.stamp, src: r.src });
   }
   return { entries: out, skipped, repeats };
 }
@@ -263,7 +265,7 @@ function buildItems(entries, meta) {
     if (/\.json$/i.test(e.name)) d.json.push(e); else if (IMG.test(e.name) || VID.test(e.name)) d.media.push(e);
   }
   function mk(e) { return { id: e.id, entry: e, name: e.name, service: e.service, folder: e.folder, dir: e.dir, size: e.size, extra: [], albums: [], edited: false,
-    kind: IMG.test(e.name) ? 'image' : VID.test(e.name) ? 'video' : 'file', url: '', taken: 0, title: e.name, fav: false }; }
+    kind: IMG.test(e.name) ? 'image' : VID.test(e.name) ? 'video' : 'file', taken: 0, files: [e], title: e.name, fav: false }; }
   for (const d of dirs.values()) {
     const map = sidecarIndex(d.json), byCar = new Map(), byName = new Map(), local = [];
     const info = d.media.map(e => { const f = nameForms(e.name); return { e, f, car: findSidecar(f.forms, map) }; });
@@ -272,23 +274,23 @@ function buildItems(entries, meta) {
     for (const x of info) {
       const key = x.f.edited && x.f.forms.map(f => (f[1] ? stemOf(f[0]) + '(' + f[1] + ')' + extOf(f[0]) : f[0]).toLowerCase()).find(k => byName.has(k));
       const owner = (x.car && byCar.get(x.car)) || (key && byName.get(key));
-      if (owner) { owner.extra.push(x.e); if (x.f.edited) owner.edited = true; continue; }
+      if (owner) { owner.extra.push(x.e); owner.files.push(x.e); if (x.f.edited) owner.edited = true; continue; }
       if (!x.car && VID.test(x.e.name)) { loose.push(x.e); continue; }
       const it = mk(x.e);
       const m = x.car && meta.get(x.car.id);
       if (m) {
-        it.url = /^https:\/\/photos\.google\.com\//.test(m.url || '') ? m.url : '';
+        it.url = typeof m.url === 'string' ? m.url : ''; // identifies the photo, never opened
         it.taken = Number(m.photoTakenTime?.timestamp) || 0; it.title = typeof m.title === 'string' && m.title ? m.title : it.name;
         it.fav = !!m.favorited; it.trashed = !!m.trashed;
         const o = m.googlePhotosOrigin || {}; it.shared = 'fromPartnerSharing' in o || 'fromSharedAlbum' in o;
       }
-      if (x.car) byCar.set(x.car, it);
+      if (x.car) { byCar.set(x.car, it); it.files.push(x.car); }
       byName.set(x.e.name.toLowerCase(), it); local.push(it);
     }
     const stems = new Map(local.filter(i => i.kind === 'image').map(i => [stemOf(i.name).toLowerCase(), i]));
     for (const v of loose) {
       const o = stems.get(stemOf(v.name).toLowerCase()) || stems.get(v.name.toLowerCase());
-      if (o) { o.extra.push(v); o.motion = true; o.size += v.size; } else local.push(mk(v));
+      if (o) { o.extra.push(v); o.files.push(v); o.motion = true; o.size += v.size; } else local.push(mk(v));
     }
     items.push(...local);
   }
@@ -304,7 +306,8 @@ function mergeAlbumCopies(items) {
   const isYear = i => YEAR_DIR.test(i.folder);
   const absorb = (to, from) => {
     for (const a of [from.folder, ...from.albums]) if (!YEAR_DIR.test(a) && a !== to.folder && !to.albums.includes(a)) to.albums.push(a);
-    to.edited ||= from.edited; to.fav ||= from.fav; to.url ||= from.url; to.taken ||= from.taken;
+    to.files.push(...from.files);
+    to.edited ||= from.edited; to.fav ||= from.fav; to.taken ||= from.taken;
   };
   const out = items.filter(i => i.service !== 'photos'), byUrl = new Map(), rest = [];
   for (const i of items.filter(i => i.service === 'photos').sort((a, b) => isYear(b) - isYear(a))) {
@@ -444,6 +447,8 @@ class Choices {
     const gs = this.of.get(i.id) || [];
     return gs.every(g => this.groupOk(g)) && (this.alive(i) || gs.length > 0);
   }
+  // Items in a group with fewer pixels than its sharpest picture.
+  static lower(g) { const top = Math.max(...g.map(pixels)); return g.filter(i => i.fp && pixels(i) < top); }
   // Returns false, and changes nothing, when the choice is unsafe.
   set(items, on) {
     const before = new Set(this.marks);
@@ -451,6 +456,42 @@ class Choices {
     if (on && !items.every(i => this.itemOk(i))) { this.marks = before; return false; }
     return true;
   }
+}
+
+// ---------- Setting files aside on disk ----------
+// Every file on disk that belongs to the marked items: the photo, its details file, edited export, Live video and album copies.
+function filesToMove(all, marks) {
+  const keep = new Set(), out = new Map();
+  for (const i of all) if (!marks.has(i.id)) i.files.forEach(f => keep.add(f.path));
+  for (const i of all) if (marks.has(i.id)) for (const f of i.files) if (!keep.has(f.path)) out.set(f.path, f);
+  return [...out.values()];
+}
+async function dirAt(root, parts, create = false) { let d = root; for (const p of parts) d = await d.getDirectoryHandle(p, { create }); return d; }
+// The person may pick the scanned folder, one above it or one inside it. Finds how scanned paths map onto the picked folder.
+async function locate(root, entries) {
+  for (const e of entries.slice(0, 20)) {
+    const parts = e.path.split('/');
+    for (let cut = 0; cut < parts.length; cut++) {
+      try {
+        const rel = parts.slice(cut), f = await (await (await dirAt(root, rel.slice(0, -1))).getFileHandle(rel[rel.length - 1])).getFile();
+        if (f.size === e.size && 'm' + f.lastModified === e.stamp) return parts.slice(0, cut);
+      } catch {}
+    }
+  }
+  return null;
+}
+// Moves one file to the same relative place under `bin`. The original is removed only once its copy is complete.
+async function moveFile(root, bin, e, prefix) {
+  const parts = e.path.split('/');
+  if (prefix.some((p, i) => parts[i] !== p)) throw new Error('outside the chosen folder');
+  const rel = parts.slice(prefix.length), name = rel.pop(), from = await dirAt(root, rel), h = await from.getFileHandle(name), f = await h.getFile();
+  if (f.size !== e.size || 'm' + f.lastModified !== e.stamp) throw new Error('changed since the scan');
+  const to = await dirAt(bin, rel, true), out = await to.getFileHandle(name, { create: true });
+  try {
+    await f.stream().pipeTo(await out.createWritable());
+    if ((await out.getFile()).size !== f.size) throw new Error('copy incomplete');
+  } catch (err) { await to.removeEntry(name).catch(() => {}); throw err; }
+  await from.removeEntry(name);
 }
 // Hashing and picture decoding. Runs inside workers, or in the page itself where workers are blocked.
 let heif;
@@ -526,6 +567,7 @@ const PHOTOS_DIR = /^google (photos?|fotos?|kuvat|フォト|фото|fotoğrafla
 const DRIVE_DIR = /^(google )?drive$/i;
 const YEAR_DIR = /^(photos from|fotos de|fotos del|fotos des de|fotos von|fotos aus|foto del|foto dal|photos de|photos du|foto's uit|zdjęcia z) (18|19|20)\d\d$/i;
 const TRASH_DIR = /^(trash|bin|paperera|papelera|corbeille|papierkorb|cestino|prullenbak|lixeira|lixo)$/i;
+const BIN_DIR = /(^|\/)To delete \d{4}-\d\d-\d\d [^/]*\//;
 const clean = s => s.normalize('NFC').replace(/[\s\u00a0\u202f]+/g, ' ').trim();
 const extOf = n => { const i = n.lastIndexOf('.'); return i > 0 ? n.slice(i) : ''; };
 const stemOf = n => { const e = extOf(n); return e ? n.slice(0, -e.length) : n; };
@@ -620,6 +662,7 @@ function classify(raw) {
   const photoTops = new Set();
   for (const r of raw) { const p = inTakeout(r); if (p && p.length >= 3 && !DRIVE_DIR.test(p[0]) && /\D(19|20)\d\d$/.test(p[1]) && (IMG.test(p[2]) || VID.test(p[2]))) photoTops.add(p[0]); }
   for (const r of raw) {
+    if (BIN_DIR.test(r.path)) continue; // files this tool already set aside
     let parts = r.path.split('/').filter(Boolean).map(clean);
     const t = parts.findIndex(p => /^takeout$/i.test(p));
     if (t >= 0) parts = parts.slice(t + 1);
@@ -637,7 +680,7 @@ function classify(raw) {
     // Same path twice means two exports (or a ZIP and its unpacked folder), never two copies in the account.
     if (seen.has(id)) { repeats++; continue; }
     seen.set(id, 1);
-    out.push({ id, name, dir: parts.slice(0, -1).join('/'), folder: parts[parts.length - 2] || '', service, size: r.size, stamp: r.stamp, src: r.src });
+    out.push({ id, name, dir: parts.slice(0, -1).join('/'), folder: parts[parts.length - 2] || '', service, path: r.path, size: r.size, stamp: r.stamp, src: r.src });
   }
   return { entries: out, skipped, repeats };
 }
@@ -691,7 +734,7 @@ function buildItems(entries, meta) {
     if (/\.json$/i.test(e.name)) d.json.push(e); else if (IMG.test(e.name) || VID.test(e.name)) d.media.push(e);
   }
   function mk(e) { return { id: e.id, entry: e, name: e.name, service: e.service, folder: e.folder, dir: e.dir, size: e.size, extra: [], albums: [], edited: false,
-    kind: IMG.test(e.name) ? 'image' : VID.test(e.name) ? 'video' : 'file', url: '', taken: 0, title: e.name, fav: false }; }
+    kind: IMG.test(e.name) ? 'image' : VID.test(e.name) ? 'video' : 'file', taken: 0, files: [e], title: e.name, fav: false }; }
   for (const d of dirs.values()) {
     const map = sidecarIndex(d.json), byCar = new Map(), byName = new Map(), local = [];
     const info = d.media.map(e => { const f = nameForms(e.name); return { e, f, car: findSidecar(f.forms, map) }; });
@@ -700,23 +743,23 @@ function buildItems(entries, meta) {
     for (const x of info) {
       const key = x.f.edited && x.f.forms.map(f => (f[1] ? stemOf(f[0]) + '(' + f[1] + ')' + extOf(f[0]) : f[0]).toLowerCase()).find(k => byName.has(k));
       const owner = (x.car && byCar.get(x.car)) || (key && byName.get(key));
-      if (owner) { owner.extra.push(x.e); if (x.f.edited) owner.edited = true; continue; }
+      if (owner) { owner.extra.push(x.e); owner.files.push(x.e); if (x.f.edited) owner.edited = true; continue; }
       if (!x.car && VID.test(x.e.name)) { loose.push(x.e); continue; }
       const it = mk(x.e);
       const m = x.car && meta.get(x.car.id);
       if (m) {
-        it.url = /^https:\/\/photos\.google\.com\//.test(m.url || '') ? m.url : '';
+        it.url = typeof m.url === 'string' ? m.url : ''; // identifies the photo, never opened
         it.taken = Number(m.photoTakenTime?.timestamp) || 0; it.title = typeof m.title === 'string' && m.title ? m.title : it.name;
         it.fav = !!m.favorited; it.trashed = !!m.trashed;
         const o = m.googlePhotosOrigin || {}; it.shared = 'fromPartnerSharing' in o || 'fromSharedAlbum' in o;
       }
-      if (x.car) byCar.set(x.car, it);
+      if (x.car) { byCar.set(x.car, it); it.files.push(x.car); }
       byName.set(x.e.name.toLowerCase(), it); local.push(it);
     }
     const stems = new Map(local.filter(i => i.kind === 'image').map(i => [stemOf(i.name).toLowerCase(), i]));
     for (const v of loose) {
       const o = stems.get(stemOf(v.name).toLowerCase()) || stems.get(v.name.toLowerCase());
-      if (o) { o.extra.push(v); o.motion = true; o.size += v.size; } else local.push(mk(v));
+      if (o) { o.extra.push(v); o.files.push(v); o.motion = true; o.size += v.size; } else local.push(mk(v));
     }
     items.push(...local);
   }
@@ -732,7 +775,8 @@ function mergeAlbumCopies(items) {
   const isYear = i => YEAR_DIR.test(i.folder);
   const absorb = (to, from) => {
     for (const a of [from.folder, ...from.albums]) if (!YEAR_DIR.test(a) && a !== to.folder && !to.albums.includes(a)) to.albums.push(a);
-    to.edited ||= from.edited; to.fav ||= from.fav; to.url ||= from.url; to.taken ||= from.taken;
+    to.files.push(...from.files);
+    to.edited ||= from.edited; to.fav ||= from.fav; to.taken ||= from.taken;
   };
   const out = items.filter(i => i.service !== 'photos'), byUrl = new Map(), rest = [];
   for (const i of items.filter(i => i.service === 'photos').sort((a, b) => isYear(b) - isYear(a))) {
@@ -872,6 +916,8 @@ class Choices {
     const gs = this.of.get(i.id) || [];
     return gs.every(g => this.groupOk(g)) && (this.alive(i) || gs.length > 0);
   }
+  // Items in a group with fewer pixels than its sharpest picture.
+  static lower(g) { const top = Math.max(...g.map(pixels)); return g.filter(i => i.fp && pixels(i) < top); }
   // Returns false, and changes nothing, when the choice is unsafe.
   set(items, on) {
     const before = new Set(this.marks);
@@ -879,6 +925,42 @@ class Choices {
     if (on && !items.every(i => this.itemOk(i))) { this.marks = before; return false; }
     return true;
   }
+}
+
+// ---------- Setting files aside on disk ----------
+// Every file on disk that belongs to the marked items: the photo, its details file, edited export, Live video and album copies.
+function filesToMove(all, marks) {
+  const keep = new Set(), out = new Map();
+  for (const i of all) if (!marks.has(i.id)) i.files.forEach(f => keep.add(f.path));
+  for (const i of all) if (marks.has(i.id)) for (const f of i.files) if (!keep.has(f.path)) out.set(f.path, f);
+  return [...out.values()];
+}
+async function dirAt(root, parts, create = false) { let d = root; for (const p of parts) d = await d.getDirectoryHandle(p, { create }); return d; }
+// The person may pick the scanned folder, one above it or one inside it. Finds how scanned paths map onto the picked folder.
+async function locate(root, entries) {
+  for (const e of entries.slice(0, 20)) {
+    const parts = e.path.split('/');
+    for (let cut = 0; cut < parts.length; cut++) {
+      try {
+        const rel = parts.slice(cut), f = await (await (await dirAt(root, rel.slice(0, -1))).getFileHandle(rel[rel.length - 1])).getFile();
+        if (f.size === e.size && 'm' + f.lastModified === e.stamp) return parts.slice(0, cut);
+      } catch {}
+    }
+  }
+  return null;
+}
+// Moves one file to the same relative place under `bin`. The original is removed only once its copy is complete.
+async function moveFile(root, bin, e, prefix) {
+  const parts = e.path.split('/');
+  if (prefix.some((p, i) => parts[i] !== p)) throw new Error('outside the chosen folder');
+  const rel = parts.slice(prefix.length), name = rel.pop(), from = await dirAt(root, rel), h = await from.getFileHandle(name), f = await h.getFile();
+  if (f.size !== e.size || 'm' + f.lastModified !== e.stamp) throw new Error('changed since the scan');
+  const to = await dirAt(bin, rel, true), out = await to.getFileHandle(name, { create: true });
+  try {
+    await f.stream().pipeTo(await out.createWritable());
+    if ((await out.getFile()).size !== f.size) throw new Error('copy incomplete');
+  } catch (err) { await to.removeEntry(name).catch(() => {}); throw err; }
+  await from.removeEntry(name);
 }
 const $ = s => document.querySelector(s);
 function h(tag, props = {}, ...kids) {
@@ -940,7 +1022,7 @@ async function cached(op, e) {
 }
 
 // ---------- Scan ----------
-let cancelled = false, G, C, notes, done = store.get('done');
+let cancelled = false, G, C, ITEMS, notes;
 class Cancel extends Error {}
 async function each(list, width, label, weight, fn) {
   const total = list.reduce((s, x) => s + weight(x), 0) || 1, t0 = Date.now();
@@ -962,9 +1044,10 @@ function nothingFound(files, raw, entries, skipped, flags) {
   if (raw.length) return `${files.length === 1 ? '“' + files[0].file.name + '” has' : 'These files have'} no photos or Drive files inside, only: ${raw.slice(0, 4).map(r => r.path).join(', ')}. ${all}`;
   return `${files.length === 1 ? '“' + files[0].file.name + '” is' : 'These files are'} empty. Download the export from Takeout again.`;
 }
+const SCANHINT = 'Keep this tab open and in front. If you stop, the next scan picks up what was already checked.';
 async function scan(files) { // [{path, file}]
   if (!files.length) return;
-  $('#error').hidden = true; cancelled = false; show('scan');
+  $('#error').hidden = true; cancelled = false; show('scan'); $('#scanhint').textContent = SCANHINT;
   try {
     if (!globalThis.crypto?.subtle || !globalThis.OffscreenCanvas || !globalThis.DecompressionStream) throw new Error('This browser is missing something the scan needs. Open this page in an up-to-date Chrome or Edge.');
     pool ||= await startPool(); notes = [];
@@ -1017,6 +1100,7 @@ async function scan(files) { // [{path, file}]
     const versions = versionGroups(uniq);
     const waste = g => g.slice(1).reduce((s, i) => s + i.size, 0);
     G = { exact, same, similar, versions }; for (const k in G) G[k].sort((a, b) => waste(b) - waste(a));
+    ITEMS = items; result = null;
     C = new Choices(G);
     const saved = store.get('marks');
     for (const g of exact) for (const i of g.slice(1)) if (saved[i.id] !== 0) C.set([i], true);
@@ -1044,7 +1128,7 @@ const PAGE = 25;
 const TABS = {
   exact: ['Identical', 'The contents match exactly, so deleting the extra copies loses nothing. The extras are already marked for you.'],
   same: ['Same photo, other version', 'The same picture saved again, usually resized or resent by WhatsApp. The best-quality one comes first. Nothing is marked until you choose. With screenshots and scanned pages, look closely: a small difference in the text can be missed.'],
-  similar: ['Similar shots', 'Different photos that look alike and were taken within two minutes of each other. Look closely before you choose.'],
+  similar: ['Similar shots', 'Different photos that look alike and were taken within two minutes of each other. Look closely before you choose, because every one you delete is a different photo.'],
   versions: ['File versions', 'Files with names like “Report” and “Report (1)” but different contents. They may hold different work, so open them before deleting.'],
 };
 const thumbs = new Map();
@@ -1076,17 +1160,17 @@ async function preview(i) {
 }
 const where = i => (i.service === 'photos' ? 'Google Photos' : i.service === 'drive' ? 'Drive' : 'Folder') + (i.service === 'photos' ? (i.albums.length ? ', album ' + i.albums.join(', ') : i.folder && !YEAR_DIR.test(i.folder) && !PHOTOS_DIR.test(i.folder) ? ', album ' + i.folder : '') : ': ' + (i.dir.split('/').slice(i.service === 'drive' ? 1 : 0).join(' / ') || (i.service === 'drive' ? 'My Drive' : 'top level')));
 const facts = i => [fmt(i.size), i.fp && `${i.fp.w} × ${i.fp.h_}`, i.taken && new Date(i.taken * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: tab === 'similar' ? 'medium' : 'short' })].filter(Boolean).join(' · ');
-function card(i, k, redraw) {
+function card(i, k, redraw, sharp) {
   const set = k === 'exact' ? [i] : C.classOf(i), gone = set.every(c => C.marks.has(c.id));
   const b = h('button', { type: 'button', className: 'mark' }, gone ? 'Delete' : 'Keep'); b.setAttribute('aria-pressed', gone); b.setAttribute('aria-label', (gone ? 'Marked for deletion: ' : 'Keeping: ') + i.name);
   b.onclick = () => { if (!C.set(set, !gone)) return toast('At least one has to stay. Mark another one to keep first.'); remember(set); redraw(); };
-  const tags = [i.edited && 'has edits', i.fav && 'favourite', i.motion && 'with Live video', k !== 'exact' && set.length > 1 && `${set.length} identical copies`].filter(Boolean);
+  const tags = [sharp && 'highest resolution', i.edited && 'has edits', i.fav && 'favourite', i.motion && 'with Live video', k !== 'exact' && set.length > 1 && `${set.length} identical copies`].filter(Boolean);
   return h('li', { className: 'item' + (gone ? ' gone' : '') }, picture(i), h('div', { className: 'meta' }, h('strong', { title: i.id }, i.name), h('span', {}, facts(i)), h('span', {}, where(i)), tags.length ? h('span', { className: 'tags' }, tags.join(', ')) : null), b);
 }
 function remember(items) { const m = store.get('marks'); for (const i of items) m[i.id] = C.marks.has(i.id) ? 1 : 0; store.set('marks', m); }
 function groupEl(g, k) {
-  const ul = h('ul', { className: 'group' });
-  const draw = () => { ul.replaceChildren(...g.map(i => card(i, k, () => { draw(); totals(); }))); };
+  const ul = h('ul', { className: 'group' }), low = new Set(k === 'same' || k === 'similar' ? Choices.lower(g) : []);
+  const draw = () => { ul.replaceChildren(...g.map(i => card(i, k, () => { draw(); totals(); }, low.size > 0 && !low.has(i)))); };
   draw(); return ul;
 }
 const marked = () => { const m = new Map(); for (const k in G) for (const g of G[k]) for (const i of g) if (C.marks.has(i.id)) m.set(i.id, i); return [...m.values()]; };
@@ -1106,6 +1190,16 @@ function render() {
   const bulk = h('div', { className: 'bulk' }), act = (label, on) => { const b = h('button', { type: 'button', className: 'btn quiet' }, label); b.onclick = () => {
     for (const g of gs) for (const i of on ? g.slice(1) : g) { const s = tab === 'exact' ? [i] : C.classOf(i); C.set(s, on); }
     remember(gs.flat().flatMap(i => tab === 'exact' ? [i] : C.classOf(i))); render(); }; bulk.append(b); };
+  if (tab === 'same' || tab === 'similar') {
+    const b = h('button', { type: 'button', className: 'btn main' }, 'Mark all with lower resolution');
+    b.onclick = () => {
+      const low = gs.flatMap(g => Choices.lower(g)); let n = 0;
+      for (const i of low) { const s = C.classOf(i); if (C.set(s, true)) { n++; remember(s); } }
+      render(); toast(low.length ? `${plural(n, 'lower-resolution picture')} marked. The sharpest of each group stays.` : 'No group here has a picture with lower resolution than the others.');
+    };
+    bulk.append(b);
+  }
+  if (tab === 'similar') act('Keep only the best of each, mark the rest', true);
   if (tab === 'exact' || tab === 'same') act(tab === 'same' ? 'Keep the best of each, mark the rest' : 'Mark all extra copies', true);
   act('Clear marks here', false);
   const more = gs.length > page * PAGE ? h('button', { type: 'button', className: 'btn', onclick: () => { page++; const y = scrollY; render(); scrollTo(0, y); } }, `Show more (${(gs.length - page * PAGE).toLocaleString()} left)`) : null;
@@ -1113,34 +1207,70 @@ function render() {
 }
 
 // ---------- Clean-up list ----------
-const link = i => i.service === 'photos' ? i.url || 'https://photos.google.com/search/' + encodeURIComponent(i.title) : i.service === 'drive' ? 'https://drive.google.com/drive/search?q=' + encodeURIComponent(`title:"${baseName(i.name).replace(/"/g, '')}"`) : '';
 const kept = i => { const t = C.cls.get(i.id)?.find(c => !C.marks.has(c.id)); if (t) return t; for (const g of C.of.get(i.id) || []) for (const m of g) { const a = C.classOf(m).find(c => !C.marks.has(c.id)); if (a) return a; } };
+let result = null, moving = false;
 function listView() {
-  const m = marked(), out = [];
-  if (!m.length) return [h('p', { className: 'blurb' }, 'Nothing is marked yet. Mark items in the other tabs and they will appear here.')];
+  const m = marked().sort((a, b) => b.size - a.size), out = [];
+  if (result) out.push(h('div', { className: 'result', role: 'status' }, ...result.map(t => h('p', {}, t))));
+  if (!m.length) return [...out, h('p', { className: 'blurb' }, 'Nothing is marked. Mark items in the other tabs and they will appear here.')];
+  const files = filesToMove(ITEMS, C.marks), zipped = files.some(f => f.src.lho !== undefined), able = !!window.showDirectoryPicker;
+  const go = h('button', { type: 'button', className: 'btn main', disabled: zipped || !able, onclick: () => setAside(files) }, 'Move marked files to one folder');
   const csv = h('button', { type: 'button', className: 'btn', onclick: () => {
     const q = v => { v = String(v ?? ''); if (/^[=+\-@\t\r]/.test(v)) v = "'" + v; return '"' + v.replace(/"/g, '""') + '"'; };
-    const rows = [['Delete', 'Where', 'Size (bytes)', 'Link', 'Kept instead'], ...m.map(i => [i.name, where(i), i.size, link(i), kept(i)?.id])];
+    const rows = [['Delete', 'Folder', 'Size (bytes)', 'Kept instead'], ...m.map(i => [i.name, i.dir, i.size, kept(i)?.id])];
     save('clean-up-list.csv', '\ufeff' + rows.map(r => r.map(q).join(',')).join('\r\n'), 'text/csv'); } }, 'Save as spreadsheet (CSV)');
-  out.push(h('p', { className: 'blurb' }, 'Open each link, check it is the right one, and delete it in Google. Then tick it here. Your ticks are remembered on this computer. This page never deletes anything itself.'), h('div', { className: 'bulk' }, csv));
-  const sec = (title, note, list) => {
-    if (!list.length) return;
-    list.sort((a, b) => b.size - a.size);
-    out.push(h('h2', {}, title), h('p', { className: 'blurb' }, note));
-    const ul = h('ul', { className: 'todo' });
-    let shown = 0;
-    const add = () => { const next = list.slice(shown, shown += 100); ul.append(...next.map(i => {
-      const c = h('input', { type: 'checkbox', checked: !!done[i.id] }), k = kept(i), u = link(i);
-      c.setAttribute('aria-label', 'Deleted ' + i.name); c.onchange = () => { if (c.checked) done[i.id] = 1; else delete done[i.id]; store.set('done', done); };
-      return h('li', {}, c, picture(i), h('div', { className: 'meta' }, h('strong', { title: i.id }, i.name), h('span', {}, fmt(i.size) + ' · ' + where(i)), k ? h('span', {}, 'Keeping ' + k.name + ' (' + where(k) + ')') : null),
-        u ? h('a', { href: u, target: '_blank', rel: 'noreferrer', className: 'btn' }, i.service === 'photos' ? (i.url ? 'Open photo' : 'Search in Photos') : 'Find in Drive') : null); }));
-      more.hidden = shown >= list.length; };
-    const more = h('button', { type: 'button', className: 'btn', onclick: () => add() }, 'Show more'); add(); out.push(ul, more);
-  };
-  sec('Google Photos', 'Deleting a photo here also removes it from phones that sync with this account. Deleted photos stay in the trash and use storage until you empty it.', m.filter(i => i.service === 'photos'));
-  sec('Google Drive', 'The link searches Drive for the name, so you may see every copy. Check the folder before you delete, then empty the Drive trash.', m.filter(i => i.service === 'drive'));
-  sec('Other files', 'These came from a folder outside Takeout. Find them there by name.', m.filter(i => i.service === 'files'));
-  return out;
+  out.push(h('p', { className: 'blurb' }, zipped ? 'These files are inside ZIPs, and files can’t be taken out of a ZIP one by one. Unpack the ZIPs, choose “Scan something else”, then “Choose a folder”. Your marks are remembered.'
+    : !able ? 'This browser can’t move files. Open this page in Chrome or Edge on a computer and scan the same folder there.'
+    : `This moves ${plural(files.length, 'file')} into a new “To delete” folder inside the folder you scanned, including album copies and the details files that belong to them. Then you put that one folder in the Trash. You will be asked to choose the scanned folder again and allow changes.`),
+    h('p', { className: 'blurb' }, 'This clears your disk, not your Google account.'), h('div', { className: 'bulk' }, go, csv));
+  const ul = h('ul', { className: 'todo' });
+  let shown = 0;
+  const more = h('button', { type: 'button', className: 'btn', onclick: () => add() }, 'Show more');
+  const add = () => { const next = m.slice(shown, shown += 100); ul.append(...next.map(i => {
+    const k = kept(i), b = h('button', { type: 'button', className: 'btn quiet' }, 'Keep this');
+    b.setAttribute('aria-label', 'Keep ' + i.name); b.onclick = () => { C.set([i], false); remember([i]); result = null; const y = scrollY; render(); scrollTo(0, y); };
+    return h('li', {}, picture(i), h('div', { className: 'meta' }, h('strong', { title: i.id }, i.name), h('span', {}, fmt(i.size) + (i.fp ? ` · ${i.fp.w} × ${i.fp.h_}` : '') + ' · ' + where(i)), k ? h('span', {}, 'Keeping ' + k.name + (k.fp ? ` · ${k.fp.w} × ${k.fp.h_}` : '') + ' (' + where(k) + ')') : null), b); }));
+    more.hidden = shown >= m.length; };
+  add(); out.push(ul, more); return out;
+}
+async function setAside(files) {
+  if (moving) return;
+  let root;
+  try { root = await showDirectoryPicker({ id: 'takeout', mode: 'readwrite' }); }
+  catch (e) { if (e.name !== 'AbortError') toast('The folder could not be opened here. Open this page directly in Chrome or Edge.'); return; }
+  moving = true; cancelled = false; result = null; show('scan'); $('#scanhint').textContent = 'Keep this tab open. If you stop, files already moved stay in the “To delete” folder.';
+  const moved = new Set(), failed = []; let bin, name;
+  try {
+    $('#stage').textContent = 'Checking the folder'; $('#detail').textContent = '';
+    const prefix = await locate(root, files);
+    if (!prefix) { result = ['That doesn’t look like the folder you scanned, or its files have changed since. Nothing was moved. Choose the same folder you scanned.']; return; }
+    const d = new Date(), z = n => String(n).padStart(2, '0');
+    name = `To delete ${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())} ${z(d.getHours())}.${z(d.getMinutes())}.${z(d.getSeconds())}`;
+    bin = await root.getDirectoryHandle(name, { create: true });
+    await each(files, 2, 'Moving files', f => f.size + 1e5, async f => { try { await moveFile(root, bin, f, prefix); moved.add(f.path); } catch (e) { failed.push(f.path + ' (' + e.message + ')'); } });
+  } catch (e) { if (!(e instanceof Cancel)) result = ['Something went wrong: ' + e.message]; }
+  finally {
+    moving = false;
+    if (bin) {
+      if (!moved.size) await root.removeEntry(name, { recursive: true }).catch(() => {});
+      const gb = files.filter(f => moved.has(f.path)).reduce((s, f) => s + f.size, 0);
+      result = [...(result || []), moved.size ? `Moved ${plural(moved.size, 'file')} (${fmt(gb)}) to “${name}”, inside “${root.name}”. Open it in Finder or File Explorer, check it, and put the whole folder in the Trash. The space is freed when you empty the Trash. The files keep their original folders, so you can drag any of them back.` : 'No files were moved.'];
+      if (failed.length) result.push(`${plural(failed.length, 'file')} could not be moved and stayed where they were: ${failed.slice(0, 5).join('; ')}${failed.length > 5 ? '…' : ''}`);
+      forget(moved);
+    }
+    show('review'); tab = 'list'; render();
+  }
+}
+// Takes items whose main file has left the disk out of the results.
+function forget(moved) {
+  const marks = [...C.marks];
+  ITEMS = ITEMS.filter(i => !moved.has(i.entry.path));
+  for (const i of ITEMS) i.files = i.files.filter(f => !moved.has(f.path));
+  const left = new Set(ITEMS.map(i => i.id));
+  for (const k in G) G[k] = G[k].map(g => g.filter(i => left.has(i.id))).filter(g => g.length > 1);
+  C = new Choices(G);
+  const grouped = new Map(Object.values(G).flat(2).map(i => [i.id, i]));
+  for (const id of marks) if (grouped.has(id)) C.set([grouped.get(id)], true);
 }
 function save(name, text, type) { const u = URL.createObjectURL(new Blob([text], { type })), a = h('a', { href: u, download: name }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 1e4); }
 let toastT; function toast(t) { const e = $('#toast'); e.textContent = t; e.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => e.hidden = true, 4000); }
@@ -1150,7 +1280,7 @@ const fromInput = el => { const l = [...el.files].map(f => ({ path: f.webkitRela
 $('#zips').onchange = e => fromInput(e.target); $('#dir').onchange = e => fromInput(e.target);
 $('#pickzip').onclick = () => $('#zips').click(); $('#pickdir').onclick = () => $('#dir').click();
 $('#cancel').onclick = () => { cancelled = true; };
-$('#again').onclick = () => show('start'); $('#golist').onclick = () => { tab = 'list'; render(); scrollTo(0, 0); };
+$('#again').onclick = () => show('start'); $('#golist').onclick = () => { result = null; tab = 'list'; render(); scrollTo(0, 0); };
 $('#viewer-close').onclick = () => $('#viewer').close();
 addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('over'); });
 addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('over'); });

@@ -8,6 +8,7 @@ const PHOTOS_DIR = /^google (photos?|fotos?|kuvat|フォト|фото|fotoğrafla
 const DRIVE_DIR = /^(google )?drive$/i;
 const YEAR_DIR = /^(photos from|fotos de|fotos del|fotos des de|fotos von|fotos aus|foto del|foto dal|photos de|photos du|foto's uit|zdjęcia z) (18|19|20)\d\d$/i;
 const TRASH_DIR = /^(trash|bin|paperera|papelera|corbeille|papierkorb|cestino|prullenbak|lixeira|lixo)$/i;
+const BIN_DIR = /(^|\/)To delete \d{4}-\d\d-\d\d [^/]*\//;
 const clean = s => s.normalize('NFC').replace(/[\s\u00a0\u202f]+/g, ' ').trim();
 const extOf = n => { const i = n.lastIndexOf('.'); return i > 0 ? n.slice(i) : ''; };
 const stemOf = n => { const e = extOf(n); return e ? n.slice(0, -e.length) : n; };
@@ -102,6 +103,7 @@ function classify(raw) {
   const photoTops = new Set();
   for (const r of raw) { const p = inTakeout(r); if (p && p.length >= 3 && !DRIVE_DIR.test(p[0]) && /\D(19|20)\d\d$/.test(p[1]) && (IMG.test(p[2]) || VID.test(p[2]))) photoTops.add(p[0]); }
   for (const r of raw) {
+    if (BIN_DIR.test(r.path)) continue; // files this tool already set aside
     let parts = r.path.split('/').filter(Boolean).map(clean);
     const t = parts.findIndex(p => /^takeout$/i.test(p));
     if (t >= 0) parts = parts.slice(t + 1);
@@ -119,7 +121,7 @@ function classify(raw) {
     // Same path twice means two exports (or a ZIP and its unpacked folder), never two copies in the account.
     if (seen.has(id)) { repeats++; continue; }
     seen.set(id, 1);
-    out.push({ id, name, dir: parts.slice(0, -1).join('/'), folder: parts[parts.length - 2] || '', service, size: r.size, stamp: r.stamp, src: r.src });
+    out.push({ id, name, dir: parts.slice(0, -1).join('/'), folder: parts[parts.length - 2] || '', service, path: r.path, size: r.size, stamp: r.stamp, src: r.src });
   }
   return { entries: out, skipped, repeats };
 }
@@ -173,7 +175,7 @@ function buildItems(entries, meta) {
     if (/\.json$/i.test(e.name)) d.json.push(e); else if (IMG.test(e.name) || VID.test(e.name)) d.media.push(e);
   }
   function mk(e) { return { id: e.id, entry: e, name: e.name, service: e.service, folder: e.folder, dir: e.dir, size: e.size, extra: [], albums: [], edited: false,
-    kind: IMG.test(e.name) ? 'image' : VID.test(e.name) ? 'video' : 'file', url: '', taken: 0, title: e.name, fav: false }; }
+    kind: IMG.test(e.name) ? 'image' : VID.test(e.name) ? 'video' : 'file', taken: 0, files: [e], title: e.name, fav: false }; }
   for (const d of dirs.values()) {
     const map = sidecarIndex(d.json), byCar = new Map(), byName = new Map(), local = [];
     const info = d.media.map(e => { const f = nameForms(e.name); return { e, f, car: findSidecar(f.forms, map) }; });
@@ -182,23 +184,23 @@ function buildItems(entries, meta) {
     for (const x of info) {
       const key = x.f.edited && x.f.forms.map(f => (f[1] ? stemOf(f[0]) + '(' + f[1] + ')' + extOf(f[0]) : f[0]).toLowerCase()).find(k => byName.has(k));
       const owner = (x.car && byCar.get(x.car)) || (key && byName.get(key));
-      if (owner) { owner.extra.push(x.e); if (x.f.edited) owner.edited = true; continue; }
+      if (owner) { owner.extra.push(x.e); owner.files.push(x.e); if (x.f.edited) owner.edited = true; continue; }
       if (!x.car && VID.test(x.e.name)) { loose.push(x.e); continue; }
       const it = mk(x.e);
       const m = x.car && meta.get(x.car.id);
       if (m) {
-        it.url = /^https:\/\/photos\.google\.com\//.test(m.url || '') ? m.url : '';
+        it.url = typeof m.url === 'string' ? m.url : ''; // identifies the photo, never opened
         it.taken = Number(m.photoTakenTime?.timestamp) || 0; it.title = typeof m.title === 'string' && m.title ? m.title : it.name;
         it.fav = !!m.favorited; it.trashed = !!m.trashed;
         const o = m.googlePhotosOrigin || {}; it.shared = 'fromPartnerSharing' in o || 'fromSharedAlbum' in o;
       }
-      if (x.car) byCar.set(x.car, it);
+      if (x.car) { byCar.set(x.car, it); it.files.push(x.car); }
       byName.set(x.e.name.toLowerCase(), it); local.push(it);
     }
     const stems = new Map(local.filter(i => i.kind === 'image').map(i => [stemOf(i.name).toLowerCase(), i]));
     for (const v of loose) {
       const o = stems.get(stemOf(v.name).toLowerCase()) || stems.get(v.name.toLowerCase());
-      if (o) { o.extra.push(v); o.motion = true; o.size += v.size; } else local.push(mk(v));
+      if (o) { o.extra.push(v); o.files.push(v); o.motion = true; o.size += v.size; } else local.push(mk(v));
     }
     items.push(...local);
   }
@@ -214,7 +216,8 @@ function mergeAlbumCopies(items) {
   const isYear = i => YEAR_DIR.test(i.folder);
   const absorb = (to, from) => {
     for (const a of [from.folder, ...from.albums]) if (!YEAR_DIR.test(a) && a !== to.folder && !to.albums.includes(a)) to.albums.push(a);
-    to.edited ||= from.edited; to.fav ||= from.fav; to.url ||= from.url; to.taken ||= from.taken;
+    to.files.push(...from.files);
+    to.edited ||= from.edited; to.fav ||= from.fav; to.taken ||= from.taken;
   };
   const out = items.filter(i => i.service !== 'photos'), byUrl = new Map(), rest = [];
   for (const i of items.filter(i => i.service === 'photos').sort((a, b) => isYear(b) - isYear(a))) {
@@ -354,6 +357,8 @@ class Choices {
     const gs = this.of.get(i.id) || [];
     return gs.every(g => this.groupOk(g)) && (this.alive(i) || gs.length > 0);
   }
+  // Items in a group with fewer pixels than its sharpest picture.
+  static lower(g) { const top = Math.max(...g.map(pixels)); return g.filter(i => i.fp && pixels(i) < top); }
   // Returns false, and changes nothing, when the choice is unsafe.
   set(items, on) {
     const before = new Set(this.marks);
@@ -361,4 +366,40 @@ class Choices {
     if (on && !items.every(i => this.itemOk(i))) { this.marks = before; return false; }
     return true;
   }
+}
+
+// ---------- Setting files aside on disk ----------
+// Every file on disk that belongs to the marked items: the photo, its details file, edited export, Live video and album copies.
+function filesToMove(all, marks) {
+  const keep = new Set(), out = new Map();
+  for (const i of all) if (!marks.has(i.id)) i.files.forEach(f => keep.add(f.path));
+  for (const i of all) if (marks.has(i.id)) for (const f of i.files) if (!keep.has(f.path)) out.set(f.path, f);
+  return [...out.values()];
+}
+async function dirAt(root, parts, create = false) { let d = root; for (const p of parts) d = await d.getDirectoryHandle(p, { create }); return d; }
+// The person may pick the scanned folder, one above it or one inside it. Finds how scanned paths map onto the picked folder.
+async function locate(root, entries) {
+  for (const e of entries.slice(0, 20)) {
+    const parts = e.path.split('/');
+    for (let cut = 0; cut < parts.length; cut++) {
+      try {
+        const rel = parts.slice(cut), f = await (await (await dirAt(root, rel.slice(0, -1))).getFileHandle(rel[rel.length - 1])).getFile();
+        if (f.size === e.size && 'm' + f.lastModified === e.stamp) return parts.slice(0, cut);
+      } catch {}
+    }
+  }
+  return null;
+}
+// Moves one file to the same relative place under `bin`. The original is removed only once its copy is complete.
+async function moveFile(root, bin, e, prefix) {
+  const parts = e.path.split('/');
+  if (prefix.some((p, i) => parts[i] !== p)) throw new Error('outside the chosen folder');
+  const rel = parts.slice(prefix.length), name = rel.pop(), from = await dirAt(root, rel), h = await from.getFileHandle(name), f = await h.getFile();
+  if (f.size !== e.size || 'm' + f.lastModified !== e.stamp) throw new Error('changed since the scan');
+  const to = await dirAt(bin, rel, true), out = await to.getFileHandle(name, { create: true });
+  try {
+    await f.stream().pipeTo(await out.createWritable());
+    if ((await out.getFile()).size !== f.size) throw new Error('copy incomplete');
+  } catch (err) { await to.removeEntry(name).catch(() => {}); throw err; }
+  await from.removeEntry(name);
 }

@@ -1,17 +1,20 @@
 # Takeout duplicate finder
 
-Finds duplicate photos and files in a Google Takeout export, so you can free up Google storage. It is one web page that works offline. It uploads nothing and deletes nothing.
+Finds duplicate photos and files in a Google Takeout export, so you can free up Google storage. It is one web page that works offline. It uploads nothing and deletes nothing. On request, it moves the files you marked into one folder.
 
 ## Use it
 
 1. In [Google Takeout](https://takeout.google.com), export only Drive and Google Photos, in .zip format.
 2. In Chrome or Edge, open https://jchoucin-creator.github.io/digitaltools/takeout-duplicate-finder/, or download `index.html` and open it from your computer.
-3. Drop in all the ZIP parts together, without unpacking them.
-4. Review what it found, then use the clean-up list to delete the copies in Google.
+3. Unpack all the ZIP parts and choose the folder. You can also drop in the ZIPs without unpacking them, but then you can only review.
+4. Review what it found. **Mark all with lower resolution** keeps the sharpest picture of each group.
+5. In the clean-up list, **Move marked files to one folder** gathers them in a "To delete" folder inside the one you scanned. Check it and put it in the Trash.
+
+This clears your disk. It does not change your Google account.
 
 It finds identical files, other versions of the same photo, similar shots taken within two minutes, and Drive files with copy-style names. It does not check Gmail.
 
-It has been tested on a made-up export. Check the first few links before deleting many items.
+It has been tested on a made-up export. Check the "To delete" folder before you empty the Trash.
 
 ## Change it
 
