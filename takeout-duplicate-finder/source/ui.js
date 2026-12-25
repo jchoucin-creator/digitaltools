@@ -141,6 +141,7 @@ async function scan(files) { // [{path, file}]
     const saved = store.get('marks');
     for (const g of exact) for (const i of g.slice(1)) if (saved[i.id] !== 0) C.set([i], true);
     for (const k in G) for (const g of G[k]) for (const i of g) if (saved[i.id] === 1) C.set([i], true);
+    for (const k in G) for (const g of G[k]) for (const i of g) if (saved[i.id] === 2) C.set([i], true, true);
 
     const nPh = items.filter(i => i.service === 'photos').length, nDr = items.length - nPh;
     $('#scanned').textContent = `Checked ${nPh.toLocaleString()} photos and videos and ${plural(nDr, 'other file')}.`;
@@ -199,19 +200,21 @@ const facts = i => [fmt(i.size), i.fp && `${i.fp.w} × ${i.fp.h_}`, i.taken && n
 function card(i, k, redraw, sharp) {
   const set = k === 'exact' ? [i] : C.classOf(i), gone = set.every(c => C.marks.has(c.id));
   const b = h('button', { type: 'button', className: 'mark' }, gone ? 'Delete' : 'Keep'); b.setAttribute('aria-pressed', gone); b.setAttribute('aria-label', (gone ? 'Marked for deletion: ' : 'Keeping: ') + i.name);
-  b.onclick = () => { if (!C.set(set, !gone)) return toast('At least one has to stay. Mark another one to keep first.'); remember(set); redraw(); };
+  b.onclick = () => { C.set(set, !gone, true); remember(set); redraw(); };
   const tags = [sharp && 'highest resolution', i.edited && 'has edits', i.fav && 'favourite', i.motion && 'with Live video', k !== 'exact' && set.length > 1 && `${set.length} identical copies`].filter(Boolean);
   return h('li', { className: 'item' + (gone ? ' gone' : '') }, picture(i), h('div', { className: 'meta' }, h('strong', { title: i.id }, i.name), h('span', {}, facts(i)), h('span', {}, where(i)), tags.length ? h('span', { className: 'tags' }, tags.join(', ')) : null), b);
 }
-function remember(items) { const m = store.get('marks'); for (const i of items) m[i.id] = C.marks.has(i.id) ? 1 : 0; store.set('marks', m); }
+function remember(items) { const m = store.get('marks'); for (const i of items) m[i.id] = !C.marks.has(i.id) ? 0 : C.itemOk(i) ? 1 : 2; // 2: chosen knowing that no copy stays
+  store.set('marks', m); }
 function groupEl(g, k) {
   const ul = h('ul', { className: 'group' }), low = new Set(k === 'same' || k === 'similar' ? Choices.lower(g) : []);
-  const draw = () => { ul.replaceChildren(...g.map(i => card(i, k, () => { draw(); totals(); }, low.size > 0 && !low.has(i)))); };
+  const draw = () => { const none = !C.groupOk(g); ul.classList.toggle('none', none); ul.replaceChildren(...(none ? [h('li', { className: 'warn' }, 'All of these are marked, so no copy will be kept.')] : []), ...g.map(i => card(i, k, () => { draw(); totals(); }, low.size > 0 && !low.has(i)))); };
   draw(); return ul;
 }
 const marked = () => { const m = new Map(); for (const k in G) for (const g of G[k]) for (const i of g) if (C.marks.has(i.id)) m.set(i.id, i); return [...m.values()]; };
 function totals() {
   const m = marked(); $('#sum').textContent = m.length ? `${plural(m.length, 'item')} marked, about ${fmt(m.reduce((s, i) => s + i.size, 0))}` : 'Nothing marked yet';
+  const none = Object.values(G).flat().filter(g => !C.groupOk(g)).length; if (none) $('#sum').textContent += `. No copy kept in ${plural(none, 'group')}`;
   $('#golist').disabled = !m.length;
 }
 function render() {
@@ -253,7 +256,7 @@ function listView() {
   const go = h('button', { type: 'button', className: 'btn main', disabled: zipped || !able, onclick: () => setAside(files) }, 'Move marked files to one folder');
   const csv = h('button', { type: 'button', className: 'btn', onclick: () => {
     const q = v => { v = String(v ?? ''); if (/^[=+\-@\t\r]/.test(v)) v = "'" + v; return '"' + v.replace(/"/g, '""') + '"'; };
-    const rows = [['Delete', 'Folder', 'Size (bytes)', 'Kept instead'], ...m.map(i => [i.name, i.dir, i.size, kept(i)?.id])];
+    const rows = [['Delete', 'Folder', 'Size (bytes)', 'Kept instead'], ...m.map(i => [i.name, i.dir, i.size, kept(i)?.id || 'no copy kept'])];
     save('clean-up-list.csv', '\ufeff' + rows.map(r => r.map(q).join(',')).join('\r\n'), 'text/csv'); } }, 'Save as spreadsheet (CSV)');
   out.push(h('p', { className: 'blurb' }, zipped ? 'These files are inside ZIPs, and files can’t be taken out of a ZIP one by one. Unpack the ZIPs, choose “Scan something else”, then “Choose a folder”. Your marks are remembered.'
     : !able ? 'This browser can’t move files. Open this page in Chrome or Edge on a computer and scan the same folder there.'
@@ -265,7 +268,7 @@ function listView() {
   const add = () => { const next = m.slice(shown, shown += 100); ul.append(...next.map(i => {
     const k = kept(i), b = h('button', { type: 'button', className: 'btn quiet' }, 'Keep this');
     b.setAttribute('aria-label', 'Keep ' + i.name); b.onclick = () => { C.set([i], false); remember([i]); result = null; const y = scrollY; render(); scrollTo(0, y); };
-    return h('li', {}, picture(i), h('div', { className: 'meta' }, h('strong', { title: i.id }, i.name), h('span', {}, fmt(i.size) + (i.fp ? ` · ${i.fp.w} × ${i.fp.h_}` : '') + ' · ' + where(i)), k ? h('span', {}, 'Keeping ' + k.name + (k.fp ? ` · ${k.fp.w} × ${k.fp.h_}` : '') + ' (' + where(k) + ')') : null), b); }));
+    return h('li', {}, picture(i), h('div', { className: 'meta' }, h('strong', { title: i.id }, i.name), h('span', {}, fmt(i.size) + (i.fp ? ` · ${i.fp.w} × ${i.fp.h_}` : '') + ' · ' + where(i)), k ? h('span', {}, 'Keeping ' + k.name + (k.fp ? ` · ${k.fp.w} × ${k.fp.h_}` : '') + ' (' + where(k) + ')') : h('span', { className: 'warn' }, 'No copy will be kept')), b); }));
     more.hidden = shown >= m.length; };
   add(); out.push(ul, more); return out;
 }
@@ -306,7 +309,7 @@ function forget(moved) {
   for (const k in G) G[k] = G[k].map(g => g.filter(i => left.has(i.id))).filter(g => g.length > 1);
   C = new Choices(G);
   const grouped = new Map(Object.values(G).flat(2).map(i => [i.id, i]));
-  for (const id of marks) if (grouped.has(id)) C.set([grouped.get(id)], true);
+  for (const id of marks) if (grouped.has(id)) C.set([grouped.get(id)], true, true);
 }
 function save(name, text, type) { const u = URL.createObjectURL(new Blob([text], { type })), a = h('a', { href: u, download: name }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 1e4); }
 let toastT; function toast(t) { const e = $('#toast'); e.textContent = t; e.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => e.hidden = true, 4000); }

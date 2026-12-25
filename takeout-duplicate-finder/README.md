@@ -8,6 +8,7 @@ Finds duplicate photos and files in a Google Takeout export, so you can free up 
 2. In Chrome or Edge, open https://jchoucin-creator.github.io/digitaltools/takeout-duplicate-finder/, or download `index.html` and open it from your computer.
 3. Unpack all the ZIP parts and choose the folder. You can also drop in the ZIPs without unpacking them, but then you can only review.
 4. Review what it found. **Mark all with lower resolution** keeps the sharpest picture of each group.
+   You can also mark every picture in a group by hand, and the page tells you that no copy will be kept.
 5. In the clean-up list, **Move marked files to one folder** gathers them in a "To delete" folder inside the one you scanned. Check it and put it in the Trash.
 
 This clears your disk. It does not change your Google account.

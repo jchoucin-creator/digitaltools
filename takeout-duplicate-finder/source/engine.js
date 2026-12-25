@@ -342,7 +342,7 @@ function versionGroups(items) {
 }
 
 // ---------- Choices ----------
-// Marks are item ids to delete. A mark is refused if it would leave a group with nothing kept.
+// Marks are item ids to delete. The person may delete a whole group by hand (force); the bulk buttons always leave one.
 class Choices {
   constructor(groups) { // {exact, same, similar, versions}
     this.marks = new Set(); this.cls = new Map(); this.of = new Map(); this.groups = groups;
@@ -359,11 +359,11 @@ class Choices {
   }
   // Items in a group with fewer pixels than its sharpest picture.
   static lower(g) { const top = Math.max(...g.map(pixels)); return g.filter(i => i.fp && pixels(i) < top); }
-  // Returns false, and changes nothing, when the choice is unsafe.
-  set(items, on) {
+  // Without force: returns false, and changes nothing, if it would leave a group with nothing kept.
+  set(items, on, force = false) {
     const before = new Set(this.marks);
     for (const i of items) on ? this.marks.add(i.id) : this.marks.delete(i.id);
-    if (on && !items.every(i => this.itemOk(i))) { this.marks = before; return false; }
+    if (on && !force && !items.every(i => this.itemOk(i))) { this.marks = before; return false; }
     return true;
   }
 }
