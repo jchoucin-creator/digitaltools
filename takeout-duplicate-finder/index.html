@@ -30,7 +30,8 @@ header{display:flex;gap:16px;justify-content:space-between;align-items:start;fle
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}.chips button{border:1px solid var(--line);background:transparent;color:var(--ink);border-radius:99px;padding:.25rem .8rem;cursor:pointer;font-size:.9rem}.chips button[aria-pressed=true]{border-color:var(--go);color:var(--go);font-weight:600}
 .bulk{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0 18px}
 ul.group{list-style:none;margin:0 0 14px;padding:14px;background:var(--card);border-radius:10px;display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:14px}
-li.warn{grid-column:1/-1;margin:0}.warn,.meta span.warn{color:var(--del);font-weight:600}
+li.warn,li.note{grid-column:1/-1;margin:0}.warn,.meta span.warn{color:var(--del);font-weight:600}
+li.note{color:var(--soft)}.meta span.plan{color:var(--ink);font-weight:600}
 .item{margin:0;display:flex;flex-direction:column;gap:8px;min-width:0}
 .pic{border:0;padding:0;background:var(--pic);border-radius:6px;aspect-ratio:4/3;overflow:hidden;cursor:zoom-in;display:grid;place-items:center;color:var(--soft);width:100%}
 .pic img{width:100%;height:100%;object-fit:contain;min-height:0}.ext{font-weight:600}
@@ -356,7 +357,7 @@ function mergeAlbumCopies(items) {
 }
 
 // ---------- Grouping ----------
-const COPYMARK = /( ?\(\d+\)| ?[-–] ?(copy|copia|còpia|copie|kopie)( ?\(\d+\)| \d+)?| copy( \d+)?)$/i;
+const COPYMARK = /( ?\(\d+\)| ?[-–] ?(copy|copia|còpia|copie|kopie)( ?\(\d+\)| \d+)?| (copy|copia|còpia|copie|kopie)( \d+)?)$/i;
 const COPYPRE = /^(copy of|copia de|còpia de|còpia d'|copie de|kopie von) ?/i;
 function baseName(n) {
   let s = stemOf(n), p;
@@ -364,9 +365,12 @@ function baseName(n) {
   return s || stemOf(n);
 }
 const pixels = i => i.fp ? i.fp.w * i.fp.h_ : 0;
-// Which one to keep: best quality first, then the one that is filed, favourited, edited, and not named like a copy.
+// Date on disk, in ms. Inside a Takeout export or a ZIP it is the export's date, not the file's, so it says nothing.
+const diskDate = i => i.entry && i.entry.stamp[0] === 'm' && !/(^|\/)takeout\//i.test(i.entry.path) ? Number(i.entry.stamp.slice(1)) : 0;
+const isMedia = i => i.kind !== 'file';
+// Photos and videos, which one to keep: most pixels, then the heaviest file, then the one that is filed, favourited, edited, and not named like a copy.
 function better(a, b) {
-  const s = i => [pixels(i), i.fp ? Math.round(Math.log2(i.size || 1) * 4) : 0, i.service === 'photos' ? 2 : i.service === 'drive' ? 1 : 0, i.fav ? 1 : 0, i.edited ? 1 : 0,
+  const s = i => [pixels(i), isMedia(i) ? i.size : 0, i.service === 'photos' ? 2 : i.service === 'drive' ? 1 : 0, i.fav ? 1 : 0, i.edited ? 1 : 0,
     i.albums.length, baseName(i.name) === stemOf(i.name) ? 1 : 0, -i.dir.split('/').length, -i.name.length];
   const x = s(a), y = s(b);
   for (let k = 0; k < x.length; k++) if (x[k] !== y[k]) return y[k] - x[k];
@@ -375,7 +379,10 @@ function better(a, b) {
 function exactGroups(items) {
   const m = new Map();
   for (const i of items) if (i.hash) m.has(i.hash) ? m.get(i.hash).push(i) : m.set(i.hash, [i]);
-  return [...m.values()].filter(g => g.length > 1).map(g => g.sort(better));
+  return [...m.values()].filter(g => g.length > 1).map(g => {
+    const byDate = !g.some(isMedia) && g.every(diskDate);
+    return g.sort((a, b) => (byDate && diskDate(b) - diskDate(a)) || better(a, b));
+  });
 }
 function pop(v) { v = v - ((v >>> 1) & 0x55555555) | 0; v = (v & 0x33333333) + ((v >>> 2) & 0x33333333) | 0; return Math.imul((v + (v >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24; }
 const ham = (a, b) => pop(a.h[0] ^ b.h[0]) + pop(a.h[1] ^ b.h[1]);
@@ -421,7 +428,7 @@ function similarShot(a, b) {
 const tick = () => new Promise(r => setTimeout(r));
 // Everything in a group matches its best item directly, so chains of "a bit like" never build up.
 async function samePictureGroups(items) {
-  const l = items.filter(i => i.fp).sort(better), used = new Uint8Array(l.length), out = [];
+  const l = items.filter(i => i.fp && i.kind === 'image').sort(better), used = new Uint8Array(l.length), out = [];
   const h0 = Int32Array.from(l, i => i.fp.h[0]), h1 = Int32Array.from(l, i => i.fp.h[1]); // flat arrays: this loop runs for every pair
   let t = Date.now();
   for (let i = 0; i < l.length; i++) {
@@ -435,7 +442,7 @@ async function samePictureGroups(items) {
 }
 async function similarGroups(items, seconds = 120) {
   let t = Date.now();
-  const l = items.filter(i => i.fp && i.taken).sort((a, b) => a.taken - b.taken), used = new Set(), out = [];
+  const l = items.filter(i => i.fp && i.kind === 'image' && i.taken).sort((a, b) => a.taken - b.taken), used = new Set(), out = [];
   for (let i = 0; i < l.length; i++) {
     if (used.has(i)) continue;
     const g = [l[i]];
@@ -444,6 +451,37 @@ async function similarGroups(items, seconds = 120) {
     if (Date.now() - t > 40) { await tick(); t = Date.now(); }
   }
   return out;
+}
+// Videos are the same when they last equally long and look the same at three moments. Looser than for photos, because video is compressed harder.
+const sameLength = (a, b) => Math.abs(a - b) <= Math.max(.35, a * .005);
+function sameFrame(a, b) {
+  if (a.flat && b.flat) return true;
+  if (a.flat || b.flat || ham(a, b) > 14) return false;
+  const d = diff(a, b);
+  return d.rms < 13 && d.worst < 30 && d.off < 14 && d.col < 30;
+}
+function sameVideoGroups(items) {
+  const l = items.filter(i => i.kind === 'video' && i.fp && i.fp.f).sort(better), used = new Set(), out = [];
+  for (const a of l) {
+    if (used.has(a)) continue;
+    const g = [a];
+    for (const b of l) if (b !== a && !used.has(b) && sameLength(a.fp.d, b.fp.d) && sameShape(a.fp, b.fp)
+      && a.fp.f.filter(f => !f.flat).length > 1 && a.fp.f.every((f, k) => sameFrame(f, b.fp.f[k]))) { used.add(b); g.push(b); }
+    used.add(a); if (g.length > 1) out.push(g);
+  }
+  return out;
+}
+// Puts the most recent document first. Dates written inside the files count when they all have one and they differ; otherwise the dates on disk.
+// g.sure says whether the order can be trusted, g.by which date was used.
+function byDate(g) {
+  if (g.some(isMedia)) { g.sort(better); g.sure = true; return g; }
+  for (const [by, get] of [['inside', i => i.inner || 0], ['disk', diskDate]]) {
+    if (!g.every(get)) continue;
+    const s = g.slice().sort((a, b) => get(b) - get(a));
+    if (get(s[0]) - get(s[1]) < 2000) continue;
+    g.splice(0, g.length, ...s); g.sure = true; g.by = by; return g;
+  }
+  g.sort(better); g.sure = false; return g;
 }
 // Documents whose text and pictures match although the files differ, such as two exports of a copied Google Doc.
 function contentGroups(items) {
@@ -627,7 +665,10 @@ async function takenAt(blob) {
   return 0;
 }
 async function fingerprint(src) {
-  const bmp = await decode(src), w = bmp.width, h_ = bmp.height, c = shrink(bmp, 512);
+  return { ...await printOf(await decode(src)), t: await takenAt(await toBlob(src)).catch(() => 0) };
+}
+async function printOf(bmp) {
+  const w = bmp.width, h_ = bmp.height, c = shrink(bmp, 512);
   bmp.close();
   const W = c.width, H = c.height, px = c.getContext('2d').getImageData(0, 0, W, H).data;
   const g = resample(px, W, H, 64, 64, lum), d = resample(px, W, H, 9, 8, lum), h = [0, 0];
@@ -635,7 +676,7 @@ async function fingerprint(src) {
   const cb = resample(px, W, H, 8, 8, (p, i) => p[i + 2] - lum(p, i)), cr = resample(px, W, H, 8, 8, (p, i) => p[i] - lum(p, i));
   const col = new Int16Array(128); col.set(cb.map(Math.round)); col.set(cr.map(Math.round), 64);
   let m = 0, v = 0; for (const q of g) m += q / 4096; for (const q of g) v += (q - m) ** 2 / 4096;
-  return { w, h_, h, t: await takenAt(await toBlob(src)).catch(() => 0), g: Uint8Array.from(g, Math.round), c: col, flat: Math.sqrt(v) < 4 };
+  return { w, h_, h, g: Uint8Array.from(g, Math.round), c: col, flat: Math.sqrt(v) < 4 };
 }
 async function thumb(src, max) {
   const bmp = await decode(src), c = shrink(bmp, max); bmp.close();
@@ -673,7 +714,26 @@ async function textKey(src, name) {
   if (text.length < 40) return null;
   return hashSrc({ file: new Blob([/\.(pptx|ppsx|odp)$/i.test(name) ? 'slides\n' : /\.(xlsx|xlsm|ods)$/i.test(name) ? 'sheet\n' : 'text\n', text, '\n', pics.join(',')]) });
 }
-const runJob = async (op, src, max) => op === 'ping' ? 1 : op === 'hash' ? hashSrc(src) : op === 'fp' ? fingerprint(src) : op === 'text' ? textKey(src, max) : thumb(src, max);
+// When a document was last changed, as written inside it, in ms. 0 if it doesn't say.
+async function innerDate(src, name) {
+  const blob = await toBlob(src), iso = s => { const t = s ? Date.parse(s) : 0; return t > 0 ? t : 0; };
+  if (/\.pdf$/i.test(name)) {
+    if (blob.size > 2e8) return 0;
+    const s = new TextDecoder('latin1').decode(await blob.arrayBuffer()), all = [];
+    for (const m of s.matchAll(/\/ModDate\s*\(D:(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)?(?:([+-])(\d\d)'?(\d\d)?|Z)?/g)) {
+      const off = m[7] ? (m[7] + '1') * (m[8] * 60 + +(m[9] || 0)) : 0;
+      all.push(Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0)) - off * 60000);
+    }
+    for (const m of s.matchAll(/xmp:ModifyDate(?:>|=")([^<"]{10,35})/g)) all.push(iso(m[1]));
+    return Math.max(0, ...all.filter(Boolean));
+  }
+  if (!/\.(docx|docm|pptx|ppsx|xlsx|xlsm|odt|ods|odp)$/i.test(name)) return 0;
+  const p = (await readZip(blob)).find(p => p.path === 'docProps/core.xml' || p.path === 'meta.xml');
+  if (!p || p.size > 1e6) return 0;
+  const m = (await (await toBlob(p.src)).text()).match(/<(?:dcterms:modified|dc:date)[^>]*>([^<]+)</);
+  return iso(m && m[1]);
+}
+const runJob = async (op, src, max) => op === 'ping' ? 1 : op === 'hash' ? hashSrc(src) : op === 'fp' ? fingerprint(src) : op === 'text' ? textKey(src, max) : op === 'date' ? innerDate(src, max) : op === 'frame' ? printOf(src) : thumb(src, max);
 if (typeof document === 'undefined') self.onmessage = async ({ data: { id, op, src, max } }) => {
   try { self.postMessage({ id, ok: await runJob(op, src, max) }); }
   catch (e) { self.postMessage({ id, err: String(e && e.message || e) }); }
@@ -944,7 +1004,7 @@ function mergeAlbumCopies(items) {
 }
 
 // ---------- Grouping ----------
-const COPYMARK = /( ?\(\d+\)| ?[-–] ?(copy|copia|còpia|copie|kopie)( ?\(\d+\)| \d+)?| copy( \d+)?)$/i;
+const COPYMARK = /( ?\(\d+\)| ?[-–] ?(copy|copia|còpia|copie|kopie)( ?\(\d+\)| \d+)?| (copy|copia|còpia|copie|kopie)( \d+)?)$/i;
 const COPYPRE = /^(copy of|copia de|còpia de|còpia d'|copie de|kopie von) ?/i;
 function baseName(n) {
   let s = stemOf(n), p;
@@ -952,9 +1012,12 @@ function baseName(n) {
   return s || stemOf(n);
 }
 const pixels = i => i.fp ? i.fp.w * i.fp.h_ : 0;
-// Which one to keep: best quality first, then the one that is filed, favourited, edited, and not named like a copy.
+// Date on disk, in ms. Inside a Takeout export or a ZIP it is the export's date, not the file's, so it says nothing.
+const diskDate = i => i.entry && i.entry.stamp[0] === 'm' && !/(^|\/)takeout\//i.test(i.entry.path) ? Number(i.entry.stamp.slice(1)) : 0;
+const isMedia = i => i.kind !== 'file';
+// Photos and videos, which one to keep: most pixels, then the heaviest file, then the one that is filed, favourited, edited, and not named like a copy.
 function better(a, b) {
-  const s = i => [pixels(i), i.fp ? Math.round(Math.log2(i.size || 1) * 4) : 0, i.service === 'photos' ? 2 : i.service === 'drive' ? 1 : 0, i.fav ? 1 : 0, i.edited ? 1 : 0,
+  const s = i => [pixels(i), isMedia(i) ? i.size : 0, i.service === 'photos' ? 2 : i.service === 'drive' ? 1 : 0, i.fav ? 1 : 0, i.edited ? 1 : 0,
     i.albums.length, baseName(i.name) === stemOf(i.name) ? 1 : 0, -i.dir.split('/').length, -i.name.length];
   const x = s(a), y = s(b);
   for (let k = 0; k < x.length; k++) if (x[k] !== y[k]) return y[k] - x[k];
@@ -963,7 +1026,10 @@ function better(a, b) {
 function exactGroups(items) {
   const m = new Map();
   for (const i of items) if (i.hash) m.has(i.hash) ? m.get(i.hash).push(i) : m.set(i.hash, [i]);
-  return [...m.values()].filter(g => g.length > 1).map(g => g.sort(better));
+  return [...m.values()].filter(g => g.length > 1).map(g => {
+    const byDate = !g.some(isMedia) && g.every(diskDate);
+    return g.sort((a, b) => (byDate && diskDate(b) - diskDate(a)) || better(a, b));
+  });
 }
 function pop(v) { v = v - ((v >>> 1) & 0x55555555) | 0; v = (v & 0x33333333) + ((v >>> 2) & 0x33333333) | 0; return Math.imul((v + (v >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24; }
 const ham = (a, b) => pop(a.h[0] ^ b.h[0]) + pop(a.h[1] ^ b.h[1]);
@@ -1009,7 +1075,7 @@ function similarShot(a, b) {
 const tick = () => new Promise(r => setTimeout(r));
 // Everything in a group matches its best item directly, so chains of "a bit like" never build up.
 async function samePictureGroups(items) {
-  const l = items.filter(i => i.fp).sort(better), used = new Uint8Array(l.length), out = [];
+  const l = items.filter(i => i.fp && i.kind === 'image').sort(better), used = new Uint8Array(l.length), out = [];
   const h0 = Int32Array.from(l, i => i.fp.h[0]), h1 = Int32Array.from(l, i => i.fp.h[1]); // flat arrays: this loop runs for every pair
   let t = Date.now();
   for (let i = 0; i < l.length; i++) {
@@ -1023,7 +1089,7 @@ async function samePictureGroups(items) {
 }
 async function similarGroups(items, seconds = 120) {
   let t = Date.now();
-  const l = items.filter(i => i.fp && i.taken).sort((a, b) => a.taken - b.taken), used = new Set(), out = [];
+  const l = items.filter(i => i.fp && i.kind === 'image' && i.taken).sort((a, b) => a.taken - b.taken), used = new Set(), out = [];
   for (let i = 0; i < l.length; i++) {
     if (used.has(i)) continue;
     const g = [l[i]];
@@ -1032,6 +1098,37 @@ async function similarGroups(items, seconds = 120) {
     if (Date.now() - t > 40) { await tick(); t = Date.now(); }
   }
   return out;
+}
+// Videos are the same when they last equally long and look the same at three moments. Looser than for photos, because video is compressed harder.
+const sameLength = (a, b) => Math.abs(a - b) <= Math.max(.35, a * .005);
+function sameFrame(a, b) {
+  if (a.flat && b.flat) return true;
+  if (a.flat || b.flat || ham(a, b) > 14) return false;
+  const d = diff(a, b);
+  return d.rms < 13 && d.worst < 30 && d.off < 14 && d.col < 30;
+}
+function sameVideoGroups(items) {
+  const l = items.filter(i => i.kind === 'video' && i.fp && i.fp.f).sort(better), used = new Set(), out = [];
+  for (const a of l) {
+    if (used.has(a)) continue;
+    const g = [a];
+    for (const b of l) if (b !== a && !used.has(b) && sameLength(a.fp.d, b.fp.d) && sameShape(a.fp, b.fp)
+      && a.fp.f.filter(f => !f.flat).length > 1 && a.fp.f.every((f, k) => sameFrame(f, b.fp.f[k]))) { used.add(b); g.push(b); }
+    used.add(a); if (g.length > 1) out.push(g);
+  }
+  return out;
+}
+// Puts the most recent document first. Dates written inside the files count when they all have one and they differ; otherwise the dates on disk.
+// g.sure says whether the order can be trusted, g.by which date was used.
+function byDate(g) {
+  if (g.some(isMedia)) { g.sort(better); g.sure = true; return g; }
+  for (const [by, get] of [['inside', i => i.inner || 0], ['disk', diskDate]]) {
+    if (!g.every(get)) continue;
+    const s = g.slice().sort((a, b) => get(b) - get(a));
+    if (get(s[0]) - get(s[1]) < 2000) continue;
+    g.splice(0, g.length, ...s); g.sure = true; g.by = by; return g;
+  }
+  g.sort(better); g.sure = false; return g;
 }
 // Documents whose text and pictures match although the files differ, such as two exports of a copied Google Doc.
 function contentGroups(items) {
@@ -1207,10 +1304,27 @@ const cache = (() => {
   const req = async (mode, f) => { const d = await db; if (!d) return; return new Promise(r => { try { const q = f(d.transaction('r', mode).objectStore('r')); q.onsuccess = () => r(q.result); q.onerror = () => r(); } catch { r(); } }); };
   return { get: k => req('readonly', s => s.get(k)), put: (k, v) => req('readwrite', s => s.put(v, k)) };
 })();
-async function cached(op, e, arg) {
+async function cached(op, e, arg, make = () => pool.run(op, e.src, arg)) {
   const k = [op, 2, e.id, e.size, e.stamp].join('|'), hit = await cache.get(k);
   if (hit !== undefined) return hit;
-  const v = await pool.run(op, e.src, arg); cache.put(k, v); return v;
+  const v = await make(); cache.put(k, v); return v;
+}
+
+// Reads a video's length and size, or its look at three moments. Only the page itself can play video, so this can't run in a worker.
+async function readVideo(e, frames) {
+  const url = URL.createObjectURL(await toBlob(e.src, 'video/mp4')), v = document.createElement('video');
+  const on = name => new Promise((ok, no) => { const t = setTimeout(() => no(new Error('no answer')), 10000); v.addEventListener(name, () => { clearTimeout(t); ok(); }, { once: true }); v.addEventListener('error', () => { clearTimeout(t); no(new Error('unsupported video')); }, { once: true }); });
+  try {
+    v.muted = true; v.preload = frames ? 'auto' : 'metadata';
+    const ready = on(frames ? 'loadeddata' : 'loadedmetadata'); v.src = url; await ready;
+    const out = { w: v.videoWidth, h_: v.videoHeight, d: v.duration };
+    if (!out.w || !isFinite(out.d)) throw new Error('unsupported video');
+    if (frames) {
+      out.f = [];
+      for (const p of [.1, .5, .9]) { const s = on('seeked'); v.currentTime = out.d * p; await s; const b = await createImageBitmap(v); out.f.push(await pool.run('frame', b)); b.close(); }
+    }
+    return out;
+  } finally { v.removeAttribute('src'); v.load(); URL.revokeObjectURL(url); }
 }
 
 // ---------- Scan ----------
@@ -1282,6 +1396,14 @@ async function scan(files) { // [{path, file}]
     await each(looks, pool.size, 'Looking at each photo', () => 1, async k => { const g = reps.get(k); try { const fp = await cached('fp', g[0].entry); g.forEach(i => { i.fp = fp; i.taken ||= fp.t; }); } catch { undecoded += g.length; } });
     undecoded += items.filter(i => i.kind === 'image' && NODECODE.test(i.name)).length;
 
+    const clips = new Map();
+    for (const i of items) if (i.kind === 'video') { const k = i.hash || i.id; clips.has(k) ? clips.get(k).push(i) : clips.set(k, [i]); }
+    let unplayed = 0;
+    await each([...clips.values()], 2, 'Looking at videos', () => 1, async g => { try { const m = await cached('vmeta', g[0].entry, 0, () => readVideo(g[0].entry, false)); g.forEach(i => i.fp = m); } catch { unplayed += g.length; } });
+    const played = [...clips.values()].map(g => g[0]).filter(i => i.fp).sort((a, b) => a.fp.d - b.fp.d);
+    const twins = played.filter((i, n) => (n && sameLength(i.fp.d, played[n - 1].fp.d)) || (played[n + 1] && sameLength(i.fp.d, played[n + 1].fp.d)));
+    await each(twins, 2, 'Comparing videos of the same length', () => 1, async i => { try { const f = await cached('vframes', i.entry, 0, () => readVideo(i.entry, true)); clips.get(i.hash || i.id).forEach(x => x.fp = f); } catch { unplayed++; } });
+
     const texts = new Map();
     for (const i of items) if (TEXTDOC.test(i.name) && i.size >= 40 && i.size < 3e8) { const k = i.hash || i.id; texts.has(k) ? texts.get(k).push(i) : texts.set(k, [i]); }
     let unreadDocs = 0;
@@ -1290,12 +1412,15 @@ async function scan(files) { // [{path, file}]
     $('#stage').textContent = 'Matching similar photos'; $('#detail').textContent = ''; $('#bar').removeAttribute('value'); await tick();
     const exact = exactGroups(items), extra = new Set(exact.flatMap(g => g.slice(1).map(i => i.id)));
     const uniq = items.filter(i => !extra.has(i.id));
-    const same = await samePictureGroups(uniq);
+    const same = [...await samePictureGroups(uniq), ...sameVideoGroups(uniq)];
     if (cancelled) throw new Cancel();
     const low = new Set(same.flatMap(g => g.slice(1).map(i => i.id)));
     const similar = await similarGroups(uniq.filter(i => !low.has(i.id)));
     const content = contentGroups(uniq), alike = new Set(content.flatMap(g => g.slice(1).map(i => i.id)));
     const versions = versionGroups(uniq.filter(i => !alike.has(i.id)));
+    const papers = [...new Set([...content, ...versions].flat())].filter(i => !isMedia(i));
+    await each(papers, pool.size, 'Checking document dates', () => 1, async i => { try { i.inner = await cached('date', i.entry, extOf(i.name)); } catch {} });
+    [...content, ...versions].forEach(byDate);
     const waste = g => g.slice(1).reduce((s, i) => s + i.size, 0);
     G = { exact, same, similar, content, versions }; for (const k in G) G[k].sort((a, b) => waste(b) - waste(a));
     ITEMS = items; result = null;
@@ -1317,6 +1442,7 @@ async function scan(files) { // [{path, file}]
     if (why.length) notes.push('Not compared: ' + why.join('; ') + '.');
     if (undecoded) notes.push(`${plural(undecoded, 'picture')} couldn’t be displayed (RAW, TIFF or damaged). Only identical copies of those are found.`);
     if (unread) notes.push(`${plural(unread, 'file')} couldn’t be read, so duplicates among them are missed. If they are in iCloud, download them to this computer first.`);
+    if (unplayed) notes.push(`${plural(unplayed, 'video')} couldn’t be played here. Only identical copies of those are found.`);
     if (unreadDocs) notes.push(`${plural(unreadDocs, 'document')} couldn’t be opened (protected or damaged). Only identical copies of those are found.`);
     if (skipped.size) notes.push(`Takeout services not checked: ${[...skipped.keys()].join(', ')}.`);
     $('#notes').replaceChildren(...notes.map(n => h('li', {}, n)));
@@ -1332,11 +1458,11 @@ let tab = 'exact', page = 1, kind = '';
 const KINDS = { photo: ['Photos', 'photo'], video: ['Videos', 'video'], document: ['Documents', 'document'], audio: ['Audio', 'audio file'], other: ['Other', 'other file'] };
 const PAGE = 25;
 const TABS = {
-  exact: ['Identical', 'Files of any kind whose contents match exactly, whatever they are called, so deleting the extra copies loses nothing. The extras are already marked for you.'],
-  same: ['Same photo, other version', 'The same picture saved again, usually resized or resent by WhatsApp. The best-quality one comes first. Nothing is marked until you choose. With screenshots and scanned pages, look closely: a small difference in the text can be missed.'],
+  exact: ['Identical', 'Files of any kind whose contents match exactly, whatever they are called, so deleting the extra copies loses nothing. The extras are already marked for you. For documents and other files, the most recent one on disk is kept.'],
+  same: ['Same photo or video, other version', 'The same picture or video saved again, usually resized or resent by WhatsApp. The one to keep comes first: the highest resolution or, if that is equal, the heaviest file. Nothing is marked until you choose. With screenshots and scanned pages, look closely: a small difference in the text can be missed.'],
   similar: ['Similar shots', 'Different photos that look alike and were taken within two minutes of each other. Look closely before you choose, because every one you delete is a different photo.'],
-  content: ['Same document', 'Word, Excel, PowerPoint, OpenDocument and text files with the same text and pictures, and PDFs that differ only in their date and other hidden details. Layout and formatting of documents are not compared, so open them if that matters. Nothing is marked until you choose.'],
-  versions: ['File versions', 'Files with names like “Report”, “Report (1)” and “Report 2” but different contents. They may hold different work, so open them before deleting.'],
+  content: ['Same document', 'Word, Excel, PowerPoint, OpenDocument and text files with the same text and pictures, and PDFs that differ only in their date and other hidden details. Layout and formatting of documents are not compared, so open them if that matters. The most recent one comes first. Nothing is marked until you choose.'],
+  versions: ['File versions', 'Files with names like “Report”, “Report (1)” and “Report 2” but different contents. The most recent one comes first, because it may contain corrections. They may hold different work, so open them before deleting. Nothing is marked until you choose.'],
 };
 const thumbs = new Map();
 const watcher = new IntersectionObserver(es => { for (const e of es) if (e.isIntersecting) { watcher.unobserve(e.target); e.target.load(); } }, { rootMargin: '300px' });
@@ -1367,18 +1493,26 @@ async function preview(i) {
 }
 const where = i => i.entry.again ? 'Folder: ' + i.entry.path.split('/').slice(0, -1).join(' / ') : (i.service === 'photos' ? 'Google Photos' : i.service === 'drive' ? 'Drive' : 'Folder') + (i.service === 'photos' ? (i.albums.length ? ', album ' + i.albums.join(', ') : i.folder && !YEAR_DIR.test(i.folder) && !PHOTOS_DIR.test(i.folder) ? ', album ' + i.folder : '') : ': ' + (i.dir.split('/').slice(i.service === 'drive' ? 1 : 0).join(' / ') || (i.service === 'drive' ? 'My Drive' : 'top level')));
 const facts = i => [fmt(i.size), i.fp && `${i.fp.w} × ${i.fp.h_}`, i.taken && new Date(i.taken * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: tab === 'similar' ? 'medium' : 'short' })].filter(Boolean).join(' · ');
-function card(i, k, redraw, sharp) {
+// The date that decided the order, or the best one available, and where it comes from.
+function dated(i, g) {
+  if (isMedia(i) || tab === 'similar') return '';
+  const inside = g && g.by === 'inside' ? i.inner : g && g.by === 'disk' ? 0 : i.inner, t = inside || diskDate(i);
+  return t ? `Changed ${new Date(t).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })} (${inside ? 'date inside the file' : 'date on disk'})` : 'Date of last change unknown';
+}
+function card(i, k, redraw, sharp, g) {
   const set = k === 'exact' ? [i] : C.classOf(i), gone = set.every(c => C.marks.has(c.id));
   const b = h('button', { type: 'button', className: 'mark' }, gone ? 'Delete' : 'Keep'); b.setAttribute('aria-pressed', gone); b.setAttribute('aria-label', (gone ? 'Marked for deletion: ' : 'Keeping: ') + i.name);
   b.onclick = () => { C.set(set, !gone, true); remember(set); redraw(); };
+  const plan = k !== 'exact' && k !== 'similar' && (g.sure !== false || k === 'content') ? (i === g[0] ? 'Suggested: keep' : 'Suggested: delete') : '';
+  const when = dated(i, g);
   const tags = [sharp && 'highest resolution', i.edited && 'has edits', i.fav && 'favourite', i.motion && 'with Live video', k !== 'exact' && set.length > 1 && `${set.length} identical copies`].filter(Boolean);
-  return h('li', { className: 'item' + (gone ? ' gone' : '') }, picture(i), h('div', { className: 'meta' }, h('strong', { title: i.id }, i.name), h('span', {}, facts(i)), h('span', {}, where(i)), tags.length ? h('span', { className: 'tags' }, tags.join(', ')) : null), b);
+  return h('li', { className: 'item' + (gone ? ' gone' : '') }, picture(i), h('div', { className: 'meta' }, h('strong', { title: i.id }, i.name), h('span', {}, facts(i)), when ? h('span', {}, when) : null, h('span', {}, where(i)), plan ? h('span', { className: 'plan' }, plan) : null, tags.length ? h('span', { className: 'tags' }, tags.join(', ')) : null), b);
 }
 function remember(items) { const m = store.get('marks'); for (const i of items) m[i.id] = !C.marks.has(i.id) ? 0 : C.itemOk(i) ? 1 : 2; // 2: chosen knowing that no copy stays
   store.set('marks', m); }
 function groupEl(g, k) {
   const ul = h('ul', { className: 'group' }), low = new Set(k === 'same' || k === 'similar' ? Choices.lower(g) : []);
-  const draw = () => { const none = !C.groupOk(g); ul.classList.toggle('none', none); ul.replaceChildren(...(none ? [h('li', { className: 'warn' }, 'All of these are marked, so no copy will be kept.')] : []), ...g.map(i => card(i, k, () => { draw(); totals(); }, low.size > 0 && !low.has(i)))); };
+  const draw = () => { const none = !C.groupOk(g); ul.classList.toggle('none', none); ul.replaceChildren(...(none ? [h('li', { className: 'warn' }, 'All of these are marked, so no copy will be kept.')] : []), ...(g.sure === false ? [h('li', { className: 'note' }, k === 'content' ? 'The dates don’t say which is newer. The content is the same, so either can go.' : 'The dates don’t say which is newer, so nothing is suggested. Open them to decide.')] : []), ...g.map(i => card(i, k, () => { draw(); totals(); }, low.size > 0 && !low.has(i), g))); };
   draw(); return ul;
 }
 const marked = () => { const m = new Map(); for (const k in G) for (const g of G[k]) for (const i of g) if (C.marks.has(i.id)) m.set(i.id, i); return [...m.values()]; };
@@ -1400,7 +1534,7 @@ function render() {
   const chips = kinds.length > 1 ? h('div', { className: 'chips', role: 'group', 'aria-label': 'Show only' }, ...['', ...kinds].map(k => { const b = h('button', { type: 'button' }, `${k ? KINDS[k][0] : 'All'} ${(k ? count(k) : all.length).toLocaleString()}`); b.setAttribute('aria-pressed', kind === k); b.onclick = () => { kind = k; page = 1; render(); }; return b; })) : '';
   if (!gs.length) return out.replaceChildren(h('p', { className: 'blurb' }, 'None found. The lines above show how many files were compared and what was left out.'));
   const bulk = h('div', { className: 'bulk' }), act = (label, on) => { const b = h('button', { type: 'button', className: 'btn quiet' }, label); b.onclick = () => {
-    for (const g of gs) for (const i of on ? g.slice(1) : g) { const s = tab === 'exact' ? [i] : C.classOf(i); C.set(s, on); }
+    for (const g of gs) for (const i of !on ? g : tab === 'versions' && g.sure === false ? [] : g.slice(1)) { const s = tab === 'exact' ? [i] : C.classOf(i); C.set(s, on); }
     remember(gs.flat().flatMap(i => tab === 'exact' ? [i] : C.classOf(i))); render(); }; bulk.append(b); };
   if (tab === 'same' || tab === 'similar') {
     const b = h('button', { type: 'button', className: 'btn main' }, 'Mark all with lower resolution');
@@ -1412,7 +1546,7 @@ function render() {
     bulk.append(b);
   }
   if (tab === 'similar') act('Keep only the best of each, mark the rest', true);
-  if (tab === 'exact' || tab === 'same' || tab === 'content') act(tab !== 'exact' ? 'Keep the best of each, mark the rest' : 'Mark all extra copies', true);
+  if (tab !== 'similar') act(tab === 'exact' ? 'Mark all extra copies' : 'Accept all suggestions', true);
   act('Clear marks here', false);
   const more = gs.length > page * PAGE ? h('button', { type: 'button', className: 'btn', onclick: () => { page++; const y = scrollY; render(); scrollTo(0, y); } }, `Show more (${(gs.length - page * PAGE).toLocaleString()} left)`) : null;
   out.replaceChildren(h('p', { className: 'blurb' }, blurb), chips, bulk, ...gs.slice(0, page * PAGE).map(g => groupEl(g, tab)), ...(more ? [more] : []));
@@ -1504,7 +1638,7 @@ function forget(moved) {
   ITEMS = ITEMS.filter(i => !moved.has(i.entry.path));
   for (const i of ITEMS) i.files = i.files.filter(f => !moved.has(f.path));
   const left = new Set(ITEMS.map(i => i.id));
-  for (const k in G) G[k] = G[k].map(g => g.filter(i => left.has(i.id))).filter(g => g.length > 1);
+  for (const k in G) G[k] = G[k].map(g => Object.assign(g.filter(i => left.has(i.id)), { sure: g.sure, by: g.by })).filter(g => g.length > 1);
   C = new Choices(G);
   const grouped = new Map(Object.values(G).flat(2).map(i => [i.id, i]));
   for (const id of marks) if (grouped.has(id)) C.set([grouped.get(id)], true, true);

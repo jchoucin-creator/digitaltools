@@ -59,7 +59,10 @@ async function takenAt(blob) {
   return 0;
 }
 async function fingerprint(src) {
-  const bmp = await decode(src), w = bmp.width, h_ = bmp.height, c = shrink(bmp, 512);
+  return { ...await printOf(await decode(src)), t: await takenAt(await toBlob(src)).catch(() => 0) };
+}
+async function printOf(bmp) {
+  const w = bmp.width, h_ = bmp.height, c = shrink(bmp, 512);
   bmp.close();
   const W = c.width, H = c.height, px = c.getContext('2d').getImageData(0, 0, W, H).data;
   const g = resample(px, W, H, 64, 64, lum), d = resample(px, W, H, 9, 8, lum), h = [0, 0];
@@ -67,7 +70,7 @@ async function fingerprint(src) {
   const cb = resample(px, W, H, 8, 8, (p, i) => p[i + 2] - lum(p, i)), cr = resample(px, W, H, 8, 8, (p, i) => p[i] - lum(p, i));
   const col = new Int16Array(128); col.set(cb.map(Math.round)); col.set(cr.map(Math.round), 64);
   let m = 0, v = 0; for (const q of g) m += q / 4096; for (const q of g) v += (q - m) ** 2 / 4096;
-  return { w, h_, h, t: await takenAt(await toBlob(src)).catch(() => 0), g: Uint8Array.from(g, Math.round), c: col, flat: Math.sqrt(v) < 4 };
+  return { w, h_, h, g: Uint8Array.from(g, Math.round), c: col, flat: Math.sqrt(v) < 4 };
 }
 async function thumb(src, max) {
   const bmp = await decode(src), c = shrink(bmp, max); bmp.close();
@@ -105,7 +108,26 @@ async function textKey(src, name) {
   if (text.length < 40) return null;
   return hashSrc({ file: new Blob([/\.(pptx|ppsx|odp)$/i.test(name) ? 'slides\n' : /\.(xlsx|xlsm|ods)$/i.test(name) ? 'sheet\n' : 'text\n', text, '\n', pics.join(',')]) });
 }
-const runJob = async (op, src, max) => op === 'ping' ? 1 : op === 'hash' ? hashSrc(src) : op === 'fp' ? fingerprint(src) : op === 'text' ? textKey(src, max) : thumb(src, max);
+// When a document was last changed, as written inside it, in ms. 0 if it doesn't say.
+async function innerDate(src, name) {
+  const blob = await toBlob(src), iso = s => { const t = s ? Date.parse(s) : 0; return t > 0 ? t : 0; };
+  if (/\.pdf$/i.test(name)) {
+    if (blob.size > 2e8) return 0;
+    const s = new TextDecoder('latin1').decode(await blob.arrayBuffer()), all = [];
+    for (const m of s.matchAll(/\/ModDate\s*\(D:(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)?(?:([+-])(\d\d)'?(\d\d)?|Z)?/g)) {
+      const off = m[7] ? (m[7] + '1') * (m[8] * 60 + +(m[9] || 0)) : 0;
+      all.push(Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0)) - off * 60000);
+    }
+    for (const m of s.matchAll(/xmp:ModifyDate(?:>|=")([^<"]{10,35})/g)) all.push(iso(m[1]));
+    return Math.max(0, ...all.filter(Boolean));
+  }
+  if (!/\.(docx|docm|pptx|ppsx|xlsx|xlsm|odt|ods|odp)$/i.test(name)) return 0;
+  const p = (await readZip(blob)).find(p => p.path === 'docProps/core.xml' || p.path === 'meta.xml');
+  if (!p || p.size > 1e6) return 0;
+  const m = (await (await toBlob(p.src)).text()).match(/<(?:dcterms:modified|dc:date)[^>]*>([^<]+)</);
+  return iso(m && m[1]);
+}
+const runJob = async (op, src, max) => op === 'ping' ? 1 : op === 'hash' ? hashSrc(src) : op === 'fp' ? fingerprint(src) : op === 'text' ? textKey(src, max) : op === 'date' ? innerDate(src, max) : op === 'frame' ? printOf(src) : thumb(src, max);
 if (typeof document === 'undefined') self.onmessage = async ({ data: { id, op, src, max } }) => {
   try { self.postMessage({ id, ok: await runJob(op, src, max) }); }
   catch (e) { self.postMessage({ id, err: String(e && e.message || e) }); }

@@ -51,10 +51,27 @@ const cache = (() => {
   const req = async (mode, f) => { const d = await db; if (!d) return; return new Promise(r => { try { const q = f(d.transaction('r', mode).objectStore('r')); q.onsuccess = () => r(q.result); q.onerror = () => r(); } catch { r(); } }); };
   return { get: k => req('readonly', s => s.get(k)), put: (k, v) => req('readwrite', s => s.put(v, k)) };
 })();
-async function cached(op, e, arg) {
+async function cached(op, e, arg, make = () => pool.run(op, e.src, arg)) {
   const k = [op, 2, e.id, e.size, e.stamp].join('|'), hit = await cache.get(k);
   if (hit !== undefined) return hit;
-  const v = await pool.run(op, e.src, arg); cache.put(k, v); return v;
+  const v = await make(); cache.put(k, v); return v;
+}
+
+// Reads a video's length and size, or its look at three moments. Only the page itself can play video, so this can't run in a worker.
+async function readVideo(e, frames) {
+  const url = URL.createObjectURL(await toBlob(e.src, 'video/mp4')), v = document.createElement('video');
+  const on = name => new Promise((ok, no) => { const t = setTimeout(() => no(new Error('no answer')), 10000); v.addEventListener(name, () => { clearTimeout(t); ok(); }, { once: true }); v.addEventListener('error', () => { clearTimeout(t); no(new Error('unsupported video')); }, { once: true }); });
+  try {
+    v.muted = true; v.preload = frames ? 'auto' : 'metadata';
+    const ready = on(frames ? 'loadeddata' : 'loadedmetadata'); v.src = url; await ready;
+    const out = { w: v.videoWidth, h_: v.videoHeight, d: v.duration };
+    if (!out.w || !isFinite(out.d)) throw new Error('unsupported video');
+    if (frames) {
+      out.f = [];
+      for (const p of [.1, .5, .9]) { const s = on('seeked'); v.currentTime = out.d * p; await s; const b = await createImageBitmap(v); out.f.push(await pool.run('frame', b)); b.close(); }
+    }
+    return out;
+  } finally { v.removeAttribute('src'); v.load(); URL.revokeObjectURL(url); }
 }
 
 // ---------- Scan ----------
@@ -126,6 +143,14 @@ async function scan(files) { // [{path, file}]
     await each(looks, pool.size, 'Looking at each photo', () => 1, async k => { const g = reps.get(k); try { const fp = await cached('fp', g[0].entry); g.forEach(i => { i.fp = fp; i.taken ||= fp.t; }); } catch { undecoded += g.length; } });
     undecoded += items.filter(i => i.kind === 'image' && NODECODE.test(i.name)).length;
 
+    const clips = new Map();
+    for (const i of items) if (i.kind === 'video') { const k = i.hash || i.id; clips.has(k) ? clips.get(k).push(i) : clips.set(k, [i]); }
+    let unplayed = 0;
+    await each([...clips.values()], 2, 'Looking at videos', () => 1, async g => { try { const m = await cached('vmeta', g[0].entry, 0, () => readVideo(g[0].entry, false)); g.forEach(i => i.fp = m); } catch { unplayed += g.length; } });
+    const played = [...clips.values()].map(g => g[0]).filter(i => i.fp).sort((a, b) => a.fp.d - b.fp.d);
+    const twins = played.filter((i, n) => (n && sameLength(i.fp.d, played[n - 1].fp.d)) || (played[n + 1] && sameLength(i.fp.d, played[n + 1].fp.d)));
+    await each(twins, 2, 'Comparing videos of the same length', () => 1, async i => { try { const f = await cached('vframes', i.entry, 0, () => readVideo(i.entry, true)); clips.get(i.hash || i.id).forEach(x => x.fp = f); } catch { unplayed++; } });
+
     const texts = new Map();
     for (const i of items) if (TEXTDOC.test(i.name) && i.size >= 40 && i.size < 3e8) { const k = i.hash || i.id; texts.has(k) ? texts.get(k).push(i) : texts.set(k, [i]); }
     let unreadDocs = 0;
@@ -134,12 +159,15 @@ async function scan(files) { // [{path, file}]
     $('#stage').textContent = 'Matching similar photos'; $('#detail').textContent = ''; $('#bar').removeAttribute('value'); await tick();
     const exact = exactGroups(items), extra = new Set(exact.flatMap(g => g.slice(1).map(i => i.id)));
     const uniq = items.filter(i => !extra.has(i.id));
-    const same = await samePictureGroups(uniq);
+    const same = [...await samePictureGroups(uniq), ...sameVideoGroups(uniq)];
     if (cancelled) throw new Cancel();
     const low = new Set(same.flatMap(g => g.slice(1).map(i => i.id)));
     const similar = await similarGroups(uniq.filter(i => !low.has(i.id)));
     const content = contentGroups(uniq), alike = new Set(content.flatMap(g => g.slice(1).map(i => i.id)));
     const versions = versionGroups(uniq.filter(i => !alike.has(i.id)));
+    const papers = [...new Set([...content, ...versions].flat())].filter(i => !isMedia(i));
+    await each(papers, pool.size, 'Checking document dates', () => 1, async i => { try { i.inner = await cached('date', i.entry, extOf(i.name)); } catch {} });
+    [...content, ...versions].forEach(byDate);
     const waste = g => g.slice(1).reduce((s, i) => s + i.size, 0);
     G = { exact, same, similar, content, versions }; for (const k in G) G[k].sort((a, b) => waste(b) - waste(a));
     ITEMS = items; result = null;
@@ -161,6 +189,7 @@ async function scan(files) { // [{path, file}]
     if (why.length) notes.push('Not compared: ' + why.join('; ') + '.');
     if (undecoded) notes.push(`${plural(undecoded, 'picture')} couldn’t be displayed (RAW, TIFF or damaged). Only identical copies of those are found.`);
     if (unread) notes.push(`${plural(unread, 'file')} couldn’t be read, so duplicates among them are missed. If they are in iCloud, download them to this computer first.`);
+    if (unplayed) notes.push(`${plural(unplayed, 'video')} couldn’t be played here. Only identical copies of those are found.`);
     if (unreadDocs) notes.push(`${plural(unreadDocs, 'document')} couldn’t be opened (protected or damaged). Only identical copies of those are found.`);
     if (skipped.size) notes.push(`Takeout services not checked: ${[...skipped.keys()].join(', ')}.`);
     $('#notes').replaceChildren(...notes.map(n => h('li', {}, n)));
@@ -176,11 +205,11 @@ let tab = 'exact', page = 1, kind = '';
 const KINDS = { photo: ['Photos', 'photo'], video: ['Videos', 'video'], document: ['Documents', 'document'], audio: ['Audio', 'audio file'], other: ['Other', 'other file'] };
 const PAGE = 25;
 const TABS = {
-  exact: ['Identical', 'Files of any kind whose contents match exactly, whatever they are called, so deleting the extra copies loses nothing. The extras are already marked for you.'],
-  same: ['Same photo, other version', 'The same picture saved again, usually resized or resent by WhatsApp. The best-quality one comes first. Nothing is marked until you choose. With screenshots and scanned pages, look closely: a small difference in the text can be missed.'],
+  exact: ['Identical', 'Files of any kind whose contents match exactly, whatever they are called, so deleting the extra copies loses nothing. The extras are already marked for you. For documents and other files, the most recent one on disk is kept.'],
+  same: ['Same photo or video, other version', 'The same picture or video saved again, usually resized or resent by WhatsApp. The one to keep comes first: the highest resolution or, if that is equal, the heaviest file. Nothing is marked until you choose. With screenshots and scanned pages, look closely: a small difference in the text can be missed.'],
   similar: ['Similar shots', 'Different photos that look alike and were taken within two minutes of each other. Look closely before you choose, because every one you delete is a different photo.'],
-  content: ['Same document', 'Word, Excel, PowerPoint, OpenDocument and text files with the same text and pictures, and PDFs that differ only in their date and other hidden details. Layout and formatting of documents are not compared, so open them if that matters. Nothing is marked until you choose.'],
-  versions: ['File versions', 'Files with names like “Report”, “Report (1)” and “Report 2” but different contents. They may hold different work, so open them before deleting.'],
+  content: ['Same document', 'Word, Excel, PowerPoint, OpenDocument and text files with the same text and pictures, and PDFs that differ only in their date and other hidden details. Layout and formatting of documents are not compared, so open them if that matters. The most recent one comes first. Nothing is marked until you choose.'],
+  versions: ['File versions', 'Files with names like “Report”, “Report (1)” and “Report 2” but different contents. The most recent one comes first, because it may contain corrections. They may hold different work, so open them before deleting. Nothing is marked until you choose.'],
 };
 const thumbs = new Map();
 const watcher = new IntersectionObserver(es => { for (const e of es) if (e.isIntersecting) { watcher.unobserve(e.target); e.target.load(); } }, { rootMargin: '300px' });
@@ -211,18 +240,26 @@ async function preview(i) {
 }
 const where = i => i.entry.again ? 'Folder: ' + i.entry.path.split('/').slice(0, -1).join(' / ') : (i.service === 'photos' ? 'Google Photos' : i.service === 'drive' ? 'Drive' : 'Folder') + (i.service === 'photos' ? (i.albums.length ? ', album ' + i.albums.join(', ') : i.folder && !YEAR_DIR.test(i.folder) && !PHOTOS_DIR.test(i.folder) ? ', album ' + i.folder : '') : ': ' + (i.dir.split('/').slice(i.service === 'drive' ? 1 : 0).join(' / ') || (i.service === 'drive' ? 'My Drive' : 'top level')));
 const facts = i => [fmt(i.size), i.fp && `${i.fp.w} × ${i.fp.h_}`, i.taken && new Date(i.taken * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: tab === 'similar' ? 'medium' : 'short' })].filter(Boolean).join(' · ');
-function card(i, k, redraw, sharp) {
+// The date that decided the order, or the best one available, and where it comes from.
+function dated(i, g) {
+  if (isMedia(i) || tab === 'similar') return '';
+  const inside = g && g.by === 'inside' ? i.inner : g && g.by === 'disk' ? 0 : i.inner, t = inside || diskDate(i);
+  return t ? `Changed ${new Date(t).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })} (${inside ? 'date inside the file' : 'date on disk'})` : 'Date of last change unknown';
+}
+function card(i, k, redraw, sharp, g) {
   const set = k === 'exact' ? [i] : C.classOf(i), gone = set.every(c => C.marks.has(c.id));
   const b = h('button', { type: 'button', className: 'mark' }, gone ? 'Delete' : 'Keep'); b.setAttribute('aria-pressed', gone); b.setAttribute('aria-label', (gone ? 'Marked for deletion: ' : 'Keeping: ') + i.name);
   b.onclick = () => { C.set(set, !gone, true); remember(set); redraw(); };
+  const plan = k !== 'exact' && k !== 'similar' && (g.sure !== false || k === 'content') ? (i === g[0] ? 'Suggested: keep' : 'Suggested: delete') : '';
+  const when = dated(i, g);
   const tags = [sharp && 'highest resolution', i.edited && 'has edits', i.fav && 'favourite', i.motion && 'with Live video', k !== 'exact' && set.length > 1 && `${set.length} identical copies`].filter(Boolean);
-  return h('li', { className: 'item' + (gone ? ' gone' : '') }, picture(i), h('div', { className: 'meta' }, h('strong', { title: i.id }, i.name), h('span', {}, facts(i)), h('span', {}, where(i)), tags.length ? h('span', { className: 'tags' }, tags.join(', ')) : null), b);
+  return h('li', { className: 'item' + (gone ? ' gone' : '') }, picture(i), h('div', { className: 'meta' }, h('strong', { title: i.id }, i.name), h('span', {}, facts(i)), when ? h('span', {}, when) : null, h('span', {}, where(i)), plan ? h('span', { className: 'plan' }, plan) : null, tags.length ? h('span', { className: 'tags' }, tags.join(', ')) : null), b);
 }
 function remember(items) { const m = store.get('marks'); for (const i of items) m[i.id] = !C.marks.has(i.id) ? 0 : C.itemOk(i) ? 1 : 2; // 2: chosen knowing that no copy stays
   store.set('marks', m); }
 function groupEl(g, k) {
   const ul = h('ul', { className: 'group' }), low = new Set(k === 'same' || k === 'similar' ? Choices.lower(g) : []);
-  const draw = () => { const none = !C.groupOk(g); ul.classList.toggle('none', none); ul.replaceChildren(...(none ? [h('li', { className: 'warn' }, 'All of these are marked, so no copy will be kept.')] : []), ...g.map(i => card(i, k, () => { draw(); totals(); }, low.size > 0 && !low.has(i)))); };
+  const draw = () => { const none = !C.groupOk(g); ul.classList.toggle('none', none); ul.replaceChildren(...(none ? [h('li', { className: 'warn' }, 'All of these are marked, so no copy will be kept.')] : []), ...(g.sure === false ? [h('li', { className: 'note' }, k === 'content' ? 'The dates don’t say which is newer. The content is the same, so either can go.' : 'The dates don’t say which is newer, so nothing is suggested. Open them to decide.')] : []), ...g.map(i => card(i, k, () => { draw(); totals(); }, low.size > 0 && !low.has(i), g))); };
   draw(); return ul;
 }
 const marked = () => { const m = new Map(); for (const k in G) for (const g of G[k]) for (const i of g) if (C.marks.has(i.id)) m.set(i.id, i); return [...m.values()]; };
@@ -244,7 +281,7 @@ function render() {
   const chips = kinds.length > 1 ? h('div', { className: 'chips', role: 'group', 'aria-label': 'Show only' }, ...['', ...kinds].map(k => { const b = h('button', { type: 'button' }, `${k ? KINDS[k][0] : 'All'} ${(k ? count(k) : all.length).toLocaleString()}`); b.setAttribute('aria-pressed', kind === k); b.onclick = () => { kind = k; page = 1; render(); }; return b; })) : '';
   if (!gs.length) return out.replaceChildren(h('p', { className: 'blurb' }, 'None found. The lines above show how many files were compared and what was left out.'));
   const bulk = h('div', { className: 'bulk' }), act = (label, on) => { const b = h('button', { type: 'button', className: 'btn quiet' }, label); b.onclick = () => {
-    for (const g of gs) for (const i of on ? g.slice(1) : g) { const s = tab === 'exact' ? [i] : C.classOf(i); C.set(s, on); }
+    for (const g of gs) for (const i of !on ? g : tab === 'versions' && g.sure === false ? [] : g.slice(1)) { const s = tab === 'exact' ? [i] : C.classOf(i); C.set(s, on); }
     remember(gs.flat().flatMap(i => tab === 'exact' ? [i] : C.classOf(i))); render(); }; bulk.append(b); };
   if (tab === 'same' || tab === 'similar') {
     const b = h('button', { type: 'button', className: 'btn main' }, 'Mark all with lower resolution');
@@ -256,7 +293,7 @@ function render() {
     bulk.append(b);
   }
   if (tab === 'similar') act('Keep only the best of each, mark the rest', true);
-  if (tab === 'exact' || tab === 'same' || tab === 'content') act(tab !== 'exact' ? 'Keep the best of each, mark the rest' : 'Mark all extra copies', true);
+  if (tab !== 'similar') act(tab === 'exact' ? 'Mark all extra copies' : 'Accept all suggestions', true);
   act('Clear marks here', false);
   const more = gs.length > page * PAGE ? h('button', { type: 'button', className: 'btn', onclick: () => { page++; const y = scrollY; render(); scrollTo(0, y); } }, `Show more (${(gs.length - page * PAGE).toLocaleString()} left)`) : null;
   out.replaceChildren(h('p', { className: 'blurb' }, blurb), chips, bulk, ...gs.slice(0, page * PAGE).map(g => groupEl(g, tab)), ...(more ? [more] : []));
@@ -348,7 +385,7 @@ function forget(moved) {
   ITEMS = ITEMS.filter(i => !moved.has(i.entry.path));
   for (const i of ITEMS) i.files = i.files.filter(f => !moved.has(f.path));
   const left = new Set(ITEMS.map(i => i.id));
-  for (const k in G) G[k] = G[k].map(g => g.filter(i => left.has(i.id))).filter(g => g.length > 1);
+  for (const k in G) G[k] = G[k].map(g => Object.assign(g.filter(i => left.has(i.id)), { sure: g.sure, by: g.by })).filter(g => g.length > 1);
   C = new Choices(G);
   const grouped = new Map(Object.values(G).flat(2).map(i => [i.id, i]));
   for (const id of marks) if (grouped.has(id)) C.set([grouped.get(id)], true, true);

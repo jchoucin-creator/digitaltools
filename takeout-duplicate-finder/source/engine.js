@@ -263,7 +263,7 @@ function mergeAlbumCopies(items) {
 }
 
 // ---------- Grouping ----------
-const COPYMARK = /( ?\(\d+\)| ?[-–] ?(copy|copia|còpia|copie|kopie)( ?\(\d+\)| \d+)?| copy( \d+)?)$/i;
+const COPYMARK = /( ?\(\d+\)| ?[-–] ?(copy|copia|còpia|copie|kopie)( ?\(\d+\)| \d+)?| (copy|copia|còpia|copie|kopie)( \d+)?)$/i;
 const COPYPRE = /^(copy of|copia de|còpia de|còpia d'|copie de|kopie von) ?/i;
 function baseName(n) {
   let s = stemOf(n), p;
@@ -271,9 +271,12 @@ function baseName(n) {
   return s || stemOf(n);
 }
 const pixels = i => i.fp ? i.fp.w * i.fp.h_ : 0;
-// Which one to keep: best quality first, then the one that is filed, favourited, edited, and not named like a copy.
+// Date on disk, in ms. Inside a Takeout export or a ZIP it is the export's date, not the file's, so it says nothing.
+const diskDate = i => i.entry && i.entry.stamp[0] === 'm' && !/(^|\/)takeout\//i.test(i.entry.path) ? Number(i.entry.stamp.slice(1)) : 0;
+const isMedia = i => i.kind !== 'file';
+// Photos and videos, which one to keep: most pixels, then the heaviest file, then the one that is filed, favourited, edited, and not named like a copy.
 function better(a, b) {
-  const s = i => [pixels(i), i.fp ? Math.round(Math.log2(i.size || 1) * 4) : 0, i.service === 'photos' ? 2 : i.service === 'drive' ? 1 : 0, i.fav ? 1 : 0, i.edited ? 1 : 0,
+  const s = i => [pixels(i), isMedia(i) ? i.size : 0, i.service === 'photos' ? 2 : i.service === 'drive' ? 1 : 0, i.fav ? 1 : 0, i.edited ? 1 : 0,
     i.albums.length, baseName(i.name) === stemOf(i.name) ? 1 : 0, -i.dir.split('/').length, -i.name.length];
   const x = s(a), y = s(b);
   for (let k = 0; k < x.length; k++) if (x[k] !== y[k]) return y[k] - x[k];
@@ -282,7 +285,10 @@ function better(a, b) {
 function exactGroups(items) {
   const m = new Map();
   for (const i of items) if (i.hash) m.has(i.hash) ? m.get(i.hash).push(i) : m.set(i.hash, [i]);
-  return [...m.values()].filter(g => g.length > 1).map(g => g.sort(better));
+  return [...m.values()].filter(g => g.length > 1).map(g => {
+    const byDate = !g.some(isMedia) && g.every(diskDate);
+    return g.sort((a, b) => (byDate && diskDate(b) - diskDate(a)) || better(a, b));
+  });
 }
 function pop(v) { v = v - ((v >>> 1) & 0x55555555) | 0; v = (v & 0x33333333) + ((v >>> 2) & 0x33333333) | 0; return Math.imul((v + (v >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24; }
 const ham = (a, b) => pop(a.h[0] ^ b.h[0]) + pop(a.h[1] ^ b.h[1]);
@@ -328,7 +334,7 @@ function similarShot(a, b) {
 const tick = () => new Promise(r => setTimeout(r));
 // Everything in a group matches its best item directly, so chains of "a bit like" never build up.
 async function samePictureGroups(items) {
-  const l = items.filter(i => i.fp).sort(better), used = new Uint8Array(l.length), out = [];
+  const l = items.filter(i => i.fp && i.kind === 'image').sort(better), used = new Uint8Array(l.length), out = [];
   const h0 = Int32Array.from(l, i => i.fp.h[0]), h1 = Int32Array.from(l, i => i.fp.h[1]); // flat arrays: this loop runs for every pair
   let t = Date.now();
   for (let i = 0; i < l.length; i++) {
@@ -342,7 +348,7 @@ async function samePictureGroups(items) {
 }
 async function similarGroups(items, seconds = 120) {
   let t = Date.now();
-  const l = items.filter(i => i.fp && i.taken).sort((a, b) => a.taken - b.taken), used = new Set(), out = [];
+  const l = items.filter(i => i.fp && i.kind === 'image' && i.taken).sort((a, b) => a.taken - b.taken), used = new Set(), out = [];
   for (let i = 0; i < l.length; i++) {
     if (used.has(i)) continue;
     const g = [l[i]];
@@ -351,6 +357,37 @@ async function similarGroups(items, seconds = 120) {
     if (Date.now() - t > 40) { await tick(); t = Date.now(); }
   }
   return out;
+}
+// Videos are the same when they last equally long and look the same at three moments. Looser than for photos, because video is compressed harder.
+const sameLength = (a, b) => Math.abs(a - b) <= Math.max(.35, a * .005);
+function sameFrame(a, b) {
+  if (a.flat && b.flat) return true;
+  if (a.flat || b.flat || ham(a, b) > 14) return false;
+  const d = diff(a, b);
+  return d.rms < 13 && d.worst < 30 && d.off < 14 && d.col < 30;
+}
+function sameVideoGroups(items) {
+  const l = items.filter(i => i.kind === 'video' && i.fp && i.fp.f).sort(better), used = new Set(), out = [];
+  for (const a of l) {
+    if (used.has(a)) continue;
+    const g = [a];
+    for (const b of l) if (b !== a && !used.has(b) && sameLength(a.fp.d, b.fp.d) && sameShape(a.fp, b.fp)
+      && a.fp.f.filter(f => !f.flat).length > 1 && a.fp.f.every((f, k) => sameFrame(f, b.fp.f[k]))) { used.add(b); g.push(b); }
+    used.add(a); if (g.length > 1) out.push(g);
+  }
+  return out;
+}
+// Puts the most recent document first. Dates written inside the files count when they all have one and they differ; otherwise the dates on disk.
+// g.sure says whether the order can be trusted, g.by which date was used.
+function byDate(g) {
+  if (g.some(isMedia)) { g.sort(better); g.sure = true; return g; }
+  for (const [by, get] of [['inside', i => i.inner || 0], ['disk', diskDate]]) {
+    if (!g.every(get)) continue;
+    const s = g.slice().sort((a, b) => get(b) - get(a));
+    if (get(s[0]) - get(s[1]) < 2000) continue;
+    g.splice(0, g.length, ...s); g.sure = true; g.by = by; return g;
+  }
+  g.sort(better); g.sure = false; return g;
 }
 // Documents whose text and pictures match although the files differ, such as two exports of a copied Google Doc.
 function contentGroups(items) {
