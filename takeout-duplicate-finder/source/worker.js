@@ -1,4 +1,4 @@
-// Runs inside workers: hashing and picture decoding.
+// Hashing and picture decoding. Runs inside workers, or in the page itself where workers are blocked.
 let heif;
 async function decodeHeic(blob) {
   if (!heif) {
@@ -56,7 +56,8 @@ async function thumb(src, max) {
   const bmp = await decode(src), c = shrink(bmp, max); bmp.close();
   return c.convertToBlob({ type: 'image/jpeg', quality: .8 });
 }
-self.onmessage = async ({ data: { id, op, src, max } }) => {
-  try { self.postMessage({ id, ok: op === 'hash' ? await hashSrc(src) : op === 'fp' ? await fingerprint(src) : await thumb(src, max) }); }
+const runJob = async (op, src, max) => op === 'ping' ? 1 : op === 'hash' ? hashSrc(src) : op === 'fp' ? fingerprint(src) : thumb(src, max);
+if (typeof document === 'undefined') self.onmessage = async ({ data: { id, op, src, max } }) => {
+  try { self.postMessage({ id, ok: await runJob(op, src, max) }); }
   catch (e) { self.postMessage({ id, err: String(e && e.message || e) }); }
 };

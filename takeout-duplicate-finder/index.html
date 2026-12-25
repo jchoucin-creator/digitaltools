@@ -448,7 +448,7 @@ class Choices {
     return true;
   }
 }
-// Runs inside workers: hashing and picture decoding.
+// Hashing and picture decoding. Runs inside workers, or in the page itself where workers are blocked.
 let heif;
 async function decodeHeic(blob) {
   if (!heif) {
@@ -506,8 +506,9 @@ async function thumb(src, max) {
   const bmp = await decode(src), c = shrink(bmp, max); bmp.close();
   return c.convertToBlob({ type: 'image/jpeg', quality: .8 });
 }
-self.onmessage = async ({ data: { id, op, src, max } }) => {
-  try { self.postMessage({ id, ok: op === 'hash' ? await hashSrc(src) : op === 'fp' ? await fingerprint(src) : await thumb(src, max) }); }
+const runJob = async (op, src, max) => op === 'ping' ? 1 : op === 'hash' ? hashSrc(src) : op === 'fp' ? fingerprint(src) : thumb(src, max);
+if (typeof document === 'undefined') self.onmessage = async ({ data: { id, op, src, max } }) => {
+  try { self.postMessage({ id, ok: await runJob(op, src, max) }); }
   catch (e) { self.postMessage({ id, err: String(e && e.message || e) }); }
 };
 </script>
@@ -885,19 +886,39 @@ const store = { get(k) { try { return JSON.parse(localStorage.getItem('takeout-d
 
 // ---------- Workers and cache ----------
 let pool;
-function startPool() {
+async function startPool() {
+  try {
+    const p = workerPool();
+    await Promise.race([p.run('ping'), p.broken, new Promise((_, no) => setTimeout(() => no(new Error('no answer')), 8000))]);
+    return p;
+  } catch (e) { console.warn('Workers are blocked here, so the scan runs in the page: ' + e.message); return pagePool(); }
+}
+// Some previews and embedded pages block workers. Same jobs, one at a time, in the page.
+function pagePool() {
+  const add = code => { const s = document.createElement('script'); s.textContent = code; document.head.append(s); };
+  add($('#heif-src').textContent);
+  add(`window.takeoutRunJob = (() => { ${$('#worker-src').textContent}\nreturn runJob; })();`);
+  if (!window.takeoutRunJob) throw new Error('This preview blocks the scan. Download the page and open it in Chrome or Edge.');
+  let last = Promise.resolve(), gen = 0;
+  return { size: 1, inPage: true, clear() { gen++; }, run(op, src, max) {
+    const g = gen, job = last.then(async () => { if (g !== gen) throw new Error('stopped'); await tick(); return window.takeoutRunJob(op, src, max); });
+    last = job.catch(() => {}); return job; } };
+}
+const urlOf = blob => !pool.inPage ? URL.createObjectURL(blob) : new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = no; r.readAsDataURL(blob); });
+function workerPool() {
   const url = URL.createObjectURL(new Blob([$('#heif-src').textContent, '\n', $('#worker-src').textContent], { type: 'text/javascript' }));
   const n = Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 4) - 1)), idle = [], queue = [], wait = new Map();
-  let seq = 0;
+  let seq = 0, answered = false, fail;
+  const broken = new Promise((_, no) => { fail = no; }); broken.catch(() => {});
   const pump = () => { while (idle.length && queue.length) { const w = idle.pop(), j = queue.shift(); wait.set(j.msg.id, { ...j, w }); w.postMessage(j.msg); } };
   const spawn = () => {
     const w = new Worker(url);
-    w.onmessage = ({ data }) => { const j = wait.get(data.id); wait.delete(data.id); idle.push(w); 'ok' in data ? j.ok(data.ok) : j.no(new Error(data.err)); pump(); };
-    w.onerror = e => { e.preventDefault(); for (const [id, j] of wait) if (j.w === w) { wait.delete(id); j.no(new Error('worker stopped')); } w.terminate(); spawn(); pump(); };
+    w.onmessage = ({ data }) => { answered = true; const j = wait.get(data.id); wait.delete(data.id); idle.push(w); 'ok' in data ? j.ok(data.ok) : j.no(new Error(data.err)); pump(); };
+    w.onerror = e => { e.preventDefault(); if (!answered) return fail(new Error('worker did not start')); for (const [id, j] of wait) if (j.w === w) { wait.delete(id); j.no(new Error('worker stopped')); } w.terminate(); spawn(); pump(); };
     idle.push(w);
   };
   for (let i = 0; i < n; i++) spawn();
-  return { size: n, clear() { queue.length = 0; }, run: (op, src, max) => new Promise((ok, no) => { queue.push({ msg: { id: ++seq, op, src, max }, ok, no }); pump(); }) };
+  return { size: n, broken, clear() { queue.length = 0; }, run: (op, src, max) => new Promise((ok, no) => { queue.push({ msg: { id: ++seq, op, src, max }, ok, no }); pump(); }) };
 }
 const cache = (() => {
   const db = new Promise(r => { try { const q = indexedDB.open('takeout-dupes', 1); q.onupgradeneeded = () => q.result.createObjectStore('r'); q.onsuccess = () => r(q.result); q.onerror = () => r(null); } catch { r(null); } });
@@ -930,7 +951,7 @@ async function scan(files) { // [{path, file}]
   $('#error').hidden = true; cancelled = false; show('scan');
   try {
     if (!globalThis.crypto?.subtle || !globalThis.OffscreenCanvas || !globalThis.DecompressionStream) throw new Error('This browser is missing something the scan needs. Open this page in an up-to-date Chrome or Edge.');
-    pool ||= startPool(); notes = [];
+    pool ||= await startPool(); notes = [];
     const raw = [], zips = [];
     for (const f of files) {
       if (/\.zip$/i.test(f.path) && !/(^|\/)takeout\//i.test(f.path) && (files.length === 1 || !f.path.includes('/') || /(^|\/)takeout[^/]*\.zip$/i.test(f.path))) zips.push(f);
@@ -1018,7 +1039,7 @@ function picture(i) {
   if (i.kind !== 'image' || !i.fp) { box.append(h('span', { className: 'ext' }, extOf(i.name).slice(1).toUpperCase() || 'FILE')); return box; }
   box.load = async () => {
     const k = i.hash || i.id;
-    if (!thumbs.has(k)) thumbs.set(k, pool.run('thumb', i.entry.src, 420).then(b => URL.createObjectURL(b)));
+    if (!thumbs.has(k)) thumbs.set(k, pool.run('thumb', i.entry.src, 420).then(urlOf));
     try { box.append(h('img', { src: await thumbs.get(k), alt: '' })); } catch { box.append(h('span', { className: 'ext' }, 'No preview')); }
   };
   watcher.observe(box); return box;
@@ -1027,7 +1048,7 @@ async function preview(i) {
   const d = $('#viewer'), body = $('#viewer-body'); body.replaceChildren('Opening…'); $('#viewer-name').textContent = i.id; d.showModal();
   let url;
   try {
-    if (i.kind === 'image') { const b = await pool.run('thumb', i.entry.src, 2400); url = URL.createObjectURL(b); body.replaceChildren(h('img', { src: url, alt: i.name })); }
+    if (i.kind === 'image') { const b = await pool.run('thumb', i.entry.src, 2400); url = await urlOf(b); body.replaceChildren(h('img', { src: url, alt: i.name })); }
     else {
       const type = { '.pdf': 'application/pdf', '.txt': 'text/plain' }[extOf(i.name).toLowerCase()] || (i.kind === 'video' ? 'video/mp4' : '');
       const b = await toBlob(i.entry.src, type); url = URL.createObjectURL(b);
