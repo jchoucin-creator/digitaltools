@@ -421,6 +421,8 @@ class Choices {
   classOf(i) { return this.cls.get(i.id) || [i]; }
   alive(i) { return this.classOf(i).some(c => !this.marks.has(c.id)); }
   groupOk(g) { return g.some(i => this.alive(i)); }
+  // True when nothing of this group is kept, not even as another version in a different tab.
+  lost(g) { return !this.groupOk(g) && !(this.cls.get(g[0].id) === g && this.itemOk(g[0])); }
   itemOk(i) {
     const gs = this.of.get(i.id) || [];
     return gs.every(g => this.groupOk(g)) && (this.alive(i) || gs.length > 0);
@@ -429,9 +431,9 @@ class Choices {
   static lower(g) { const top = Math.max(...g.map(pixels)); return g.filter(i => i.fp && pixels(i) < top); }
   // Without force: returns false, and changes nothing, if it would leave a group with nothing kept.
   set(items, on, force = false) {
-    const before = new Set(this.marks);
-    for (const i of items) on ? this.marks.add(i.id) : this.marks.delete(i.id);
-    if (on && !force && !items.every(i => this.itemOk(i))) { this.marks = before; return false; }
+    const changed = items.filter(i => this.marks.has(i.id) !== on);
+    for (const i of changed) on ? this.marks.add(i.id) : this.marks.delete(i.id);
+    if (on && !force && !items.every(i => this.itemOk(i))) { for (const i of changed) this.marks.delete(i.id); return false; }
     return true;
   }
 }

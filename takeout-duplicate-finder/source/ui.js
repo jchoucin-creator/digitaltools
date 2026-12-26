@@ -259,13 +259,13 @@ function remember(items) { const m = store.get('marks'); for (const i of items) 
   store.set('marks', m); }
 function groupEl(g, k) {
   const ul = h('ul', { className: 'group' }), low = new Set(k === 'same' || k === 'similar' ? Choices.lower(g) : []);
-  const draw = () => { const none = !C.groupOk(g); ul.classList.toggle('none', none); ul.replaceChildren(...(none ? [h('li', { className: 'warn' }, 'All of these are marked, so no copy will be kept.')] : []), ...(g.sure === false ? [h('li', { className: 'note' }, k === 'content' ? 'The dates don’t say which is newer. The content is the same, so either can go.' : 'The dates don’t say which is newer, so nothing is suggested. Open them to decide.')] : []), ...g.map(i => card(i, k, () => { draw(); totals(); }, low.size > 0 && !low.has(i), g))); };
+  const draw = () => { const none = C.lost(g), covered = !none && !C.groupOk(g); ul.classList.toggle('none', none); ul.replaceChildren(...(none ? [h('li', { className: 'warn' }, 'All of these are marked, so no copy will be kept.')] : []), ...(covered ? [h('li', { className: 'note' }, 'All of these are marked, but another version is kept. See the other tabs.')] : []), ...(g.sure === false ? [h('li', { className: 'note' }, k === 'content' ? 'The dates don’t say which is newer. The content is the same, so either can go.' : 'The dates don’t say which is newer, so nothing is suggested. Open them to decide.')] : []), ...g.map(i => card(i, k, () => { draw(); totals(); }, low.size > 0 && !low.has(i), g))); };
   draw(); return ul;
 }
 const marked = () => { const m = new Map(); for (const k in G) for (const g of G[k]) for (const i of g) if (C.marks.has(i.id)) m.set(i.id, i); return [...m.values()]; };
 function totals() {
   const m = marked(); $('#sum').textContent = m.length ? `${plural(m.length, 'item')} marked, about ${fmt(m.reduce((s, i) => s + i.size, 0))}` : 'Nothing marked yet';
-  const none = Object.values(G).flat().filter(g => !C.groupOk(g)).length; if (none) $('#sum').textContent += `. No copy kept in ${plural(none, 'group')}`;
+  const none = Object.values(G).flat().filter(g => C.lost(g)).length; if (none) $('#sum').textContent += `. No copy kept in ${plural(none, 'group')}`;
   $('#golist').disabled = !m.length;
 }
 function render() {
@@ -280,21 +280,22 @@ function render() {
   const gs = kind ? all.filter(g => category(g[0]) === kind) : all;
   const chips = kinds.length > 1 ? h('div', { className: 'chips', role: 'group', 'aria-label': 'Show only' }, ...['', ...kinds].map(k => { const b = h('button', { type: 'button' }, `${k ? KINDS[k][0] : 'All'} ${(k ? count(k) : all.length).toLocaleString()}`); b.setAttribute('aria-pressed', kind === k); b.onclick = () => { kind = k; page = 1; render(); }; return b; })) : '';
   if (!gs.length) return out.replaceChildren(h('p', { className: 'blurb' }, 'None found. The lines above show how many files were compared and what was left out.'));
-  const bulk = h('div', { className: 'bulk' }), act = (label, on) => { const b = h('button', { type: 'button', className: 'btn quiet' }, label); b.onclick = () => {
-    for (const g of gs) for (const i of !on ? g : tab === 'versions' && g.sure === false ? [] : g.slice(1)) { const s = tab === 'exact' ? [i] : C.classOf(i); C.set(s, on); }
-    remember(gs.flat().flatMap(i => tab === 'exact' ? [i] : C.classOf(i))); render(); }; bulk.append(b); };
-  if (tab === 'same' || tab === 'similar') {
-    const b = h('button', { type: 'button', className: 'btn main' }, 'Mark all with lower resolution');
-    b.onclick = () => {
-      const low = gs.flatMap(g => Choices.lower(g)); let n = 0;
-      for (const i of low) { const s = C.classOf(i); if (C.set(s, true)) { n++; remember(s); } }
-      render(); toast(low.length ? `${plural(n, 'lower-resolution picture')} marked. The sharpest of each group stays.` : 'No group here has a picture with lower resolution than the others.');
-    };
-    bulk.append(b);
-  }
-  if (tab === 'similar') act('Keep only the best of each, mark the rest', true);
-  if (tab !== 'similar') act(tab === 'exact' ? 'Mark all extra copies' : 'Accept all suggestions', true);
-  act('Clear marks here', false);
+  // Buttons for everything shown in this tab, or only the chosen type when a filter is on.
+  const bulk = h('div', { className: 'bulk' }), setOf = i => tab === 'exact' ? [i] : C.classOf(i), every = gs.flat().flatMap(setOf);
+  const act = (label, run, main) => { const b = h('button', { type: 'button', className: 'btn ' + (main ? 'main' : 'quiet') }, label); b.onclick = () => { const said = run(); remember(every); render(); if (said) toast(said); }; bulk.append(b); };
+  const keepOne = groups => { for (const g of groups) {
+    if (tab === 'exact' ? !C.itemOk(g[0]) : !C.groupOk(g)) C.set(setOf(g[0]), false); // everything was marked: bring the best one back
+    for (const i of g.slice(1)) C.set(setOf(i), true);
+  } };
+  const what = kind ? { photo: 'photos', video: 'videos', document: 'documents', audio: 'audio', other: 'other files' }[kind] : 'all', unsure = gs.filter(g => g.sure === false);
+  act(`Select ${kind ? 'all ' : ''}${what}, keep one of each`, () => { keepOne(gs); return tab === 'versions' && unsure.length ? `Selected. In ${plural(unsure.length, 'group')} the dates don’t say which is newer, so check which one stays.` : 'Selected. At least one version of each stays.'; }, true);
+  act(`Select ${kind ? 'all ' : ''}${what}, keep none`, () => { C.set(every, true, true); return 'Everything here is selected. No copy will be kept.'; });
+  if (tab === 'same' || tab === 'similar') act('Select only lower resolution', () => {
+    const low = gs.flatMap(g => Choices.lower(g)), n = low.filter(i => C.set(setOf(i), true)).length;
+    return low.length ? `${plural(n, 'lower-resolution file')} selected. The sharpest of each group stays.` : 'No group here has one with lower resolution than the others.';
+  });
+  if (tab === 'versions' && unsure.length && unsure.length < gs.length) act('Select only where the date is clear', () => { keepOne(gs.filter(g => g.sure !== false)); });
+  act('Clear selection', () => { C.set(every, false); });
   const more = gs.length > page * PAGE ? h('button', { type: 'button', className: 'btn', onclick: () => { page++; const y = scrollY; render(); scrollTo(0, y); } }, `Show more (${(gs.length - page * PAGE).toLocaleString()} left)`) : null;
   out.replaceChildren(h('p', { className: 'blurb' }, blurb), chips, bulk, ...gs.slice(0, page * PAGE).map(g => groupEl(g, tab)), ...(more ? [more] : []));
 }
