@@ -413,13 +413,13 @@ function versionGroups(items) {
 // Marks are item ids to delete. The person may delete a whole group by hand (force); the bulk buttons always leave one.
 class Choices {
   constructor(groups) { // {exact, same, similar, versions}
-    this.marks = new Set(); this.cls = new Map(); this.of = new Map(); this.groups = groups;
+    this.marks = new Set(); this.gone = new Set(); this.cls = new Map(); this.of = new Map(); this.groups = groups;
     for (const g of groups.exact) for (const i of g) this.cls.set(i.id, g);
     for (const k of ['same', 'similar', 'content', 'versions']) for (const g of groups[k]) for (const i of g) for (const c of this.classOf(i))
       this.of.set(c.id, [...(this.of.get(c.id) || []), g]);
   }
   classOf(i) { return this.cls.get(i.id) || [i]; }
-  alive(i) { return this.classOf(i).some(c => !this.marks.has(c.id)); }
+  alive(i) { return this.classOf(i).some(c => !this.marks.has(c.id) && !this.gone.has(c.id)); }
   groupOk(g) { return g.some(i => this.alive(i)); }
   // True when nothing of this group is kept, not even as another version in a different tab.
   lost(g) { return !this.groupOk(g) && !(this.cls.get(g[0].id) === g && this.itemOk(g[0])); }
@@ -440,12 +440,24 @@ class Choices {
 
 // ---------- Setting files aside on disk ----------
 // Every file on disk that belongs to the marked items: the photo, its details file, edited export, Live video and album copies.
-function filesToMove(all, marks) {
+// Plus everything inside the folders selected whole, whether or not it is a duplicate.
+function filesToMove(all, marks, raw = [], folders = null) {
   const keep = new Set(), out = new Map();
   for (const i of all) if (!marks.has(i.id)) i.files.forEach(f => keep.add(f.path));
   for (const i of all) if (marks.has(i.id)) for (const f of i.files) if (!keep.has(f.path)) out.set(f.path, f);
+  if (folders && folders.size) for (const r of raw) if (inFolders(r.path, folders)) out.set(r.path, r);
   return [...out.values()];
 }
+// `folders` holds "a/b/" for a whole folder and "a/b/*" for only the files directly in it.
+function inFolders(path, folders) {
+  let i = path.lastIndexOf('/');
+  if (folders.has(path.slice(0, i + 1) + '*')) return true;
+  for (; i > 0; i = path.lastIndexOf('/', i - 1)) if (folders.has(path.slice(0, i + 1))) return true;
+  return false;
+}
+// Items whose every copy sits inside a selected folder.
+const goneWith = (items, folders) => new Set(!folders.size ? [] : items.filter(i => inFolders(i.entry.path, folders) && i.files.every(f => f.size !== i.entry.size || inFolders(f.path, folders))).map(i => i.id));
+
 // Opens a child by name. Falls back to comparing names letter by letter, because accents can be stored in two ways.
 async function child(dir, name, isDir, create = false) {
   const get = n => isDir ? dir.getDirectoryHandle(n, { create }) : dir.getFileHandle(n);

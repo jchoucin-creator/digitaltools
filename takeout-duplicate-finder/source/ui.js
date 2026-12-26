@@ -75,7 +75,7 @@ async function readVideo(e, frames) {
 }
 
 // ---------- Scan ----------
-let cancelled = false, G, C, ITEMS, notes;
+let cancelled = false, G, C, ITEMS, RAW = [], notes, folders = new Set(), cwd = '';
 class Cancel extends Error {}
 async function each(list, width, label, weight, fn) {
   const total = list.reduce((s, x) => s + weight(x), 0) || 1, t0 = Date.now();
@@ -170,7 +170,9 @@ async function scan(files) { // [{path, file}]
     [...content, ...versions].forEach(byDate);
     const waste = g => g.slice(1).reduce((s, i) => s + i.size, 0);
     G = { exact, same, similar, content, versions }; for (const k in G) G[k].sort((a, b) => waste(b) - waste(a));
-    ITEMS = items; result = null;
+    ITEMS = items; RAW = raw.filter(r => !BIN_DIR.test(r.path) && !/(^|\/)(\.DS_Store|\.localized)$/.test(r.path)); folders = new Set(); result = null;
+    cwd = RAW[0].path.slice(0, RAW[0].path.lastIndexOf('/') + 1); // start where the folders branch
+    for (const r of RAW) while (!r.path.startsWith(cwd)) cwd = cwd.slice(0, cwd.lastIndexOf('/', cwd.length - 2) + 1);
     C = new Choices(G);
     const saved = store.get('marks');
     for (const g of exact) for (const i of g.slice(1)) if (saved[i.id] !== 0) C.set([i], true);
@@ -191,7 +193,7 @@ async function scan(files) { // [{path, file}]
     if (unread) notes.push(`${plural(unread, 'file')} couldn’t be read, so duplicates among them are missed. If they are in iCloud, download them to this computer first.`);
     if (unplayed) notes.push(`${plural(unplayed, 'video')} couldn’t be played here. Only identical copies of those are found.`);
     if (unreadDocs) notes.push(`${plural(unreadDocs, 'document')} couldn’t be opened (protected or damaged). Only identical copies of those are found.`);
-    if (skipped.size) notes.push(`Takeout services not checked: ${[...skipped.keys()].join(', ')}.`);
+    if (skipped.size) notes.push(`Takeout services not checked: ${[...skipped.keys()].join(', ')}. You can still select them in “Whole folders”.`);
     $('#notes').replaceChildren(...notes.map(n => h('li', {}, n)));
     kind = ''; tab = Object.keys(G).find(k => G[k].length) || 'exact'; page = 1; show('review'); render();
   } catch (e) {
@@ -247,8 +249,8 @@ function dated(i, g) {
   return t ? `Changed ${new Date(t).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })} (${inside ? 'date inside the file' : 'date on disk'})` : 'Date of last change unknown';
 }
 function card(i, k, redraw, sharp, g) {
-  const set = k === 'exact' ? [i] : C.classOf(i), gone = set.every(c => C.marks.has(c.id));
-  const b = h('button', { type: 'button', className: 'mark' }, gone ? 'Delete' : 'Keep'); b.setAttribute('aria-pressed', gone); b.setAttribute('aria-label', (gone ? 'Marked for deletion: ' : 'Keeping: ') + i.name);
+  const swept = C.gone.has(i.id), set = k === 'exact' ? [i] : C.classOf(i), gone = swept || set.every(c => C.marks.has(c.id));
+  const b = h('button', { type: 'button', className: 'mark' }, swept ? 'In a selected folder' : gone ? 'Delete' : 'Keep'); b.disabled = swept; b.setAttribute('aria-pressed', gone); b.setAttribute('aria-label', (gone ? 'Marked for deletion: ' : 'Keeping: ') + i.name);
   b.onclick = () => { C.set(set, !gone, true); remember(set); redraw(); };
   const plan = k !== 'exact' && k !== 'similar' && (g.sure !== false || k === 'content') ? (i === g[0] ? 'Suggested: keep' : 'Suggested: delete') : '';
   const when = dated(i, g);
@@ -265,16 +267,19 @@ function groupEl(g, k) {
 const marked = () => { const m = new Map(); for (const k in G) for (const g of G[k]) for (const i of g) if (C.marks.has(i.id)) m.set(i.id, i); return [...m.values()]; };
 function totals() {
   const m = marked(); $('#sum').textContent = m.length ? `${plural(m.length, 'item')} marked, about ${fmt(m.reduce((s, i) => s + i.size, 0))}` : 'Nothing marked yet';
+  if (folders.size) { const f = RAW.filter(r => inFolders(r.path, folders)); $('#sum').textContent = (m.length ? $('#sum').textContent + ', plus ' : '') + `${plural(folders.size, 'whole folder')} with ${plural(f.length, 'file')} (${fmt(f.reduce((s, r) => s + r.size, 0))})`; }
   const none = Object.values(G).flat().filter(g => C.lost(g)).length; if (none) $('#sum').textContent += `. No copy kept in ${plural(none, 'group')}`;
-  $('#golist').disabled = !m.length;
+  $('#golist').disabled = !m.length && !folders.size;
 }
 function render() {
   watcher.disconnect();
   $('#tabs').replaceChildren(...Object.entries(TABS).map(([k, [t]]) => { const b = h('button', { type: 'button' }, t, h('span', {}, G[k].length.toLocaleString())); b.setAttribute('aria-pressed', tab === k); b.onclick = () => { tab = k; page = 1; render(); }; return b; }),
+    (() => { const b = h('button', { type: 'button' }, 'Whole folders'); b.setAttribute('aria-pressed', tab === 'folders'); b.onclick = () => { tab = 'folders'; render(); }; return b; })(),
     (() => { const b = h('button', { type: 'button', className: 'final' }, 'Clean-up list'); b.setAttribute('aria-pressed', tab === 'list'); b.onclick = () => { tab = 'list'; render(); }; return b; })());
   totals(); $('#golist').hidden = tab === 'list';
   const out = $('#out');
   if (tab === 'list') return out.replaceChildren(...listView());
+  if (tab === 'folders') return out.replaceChildren(...folderView());
   const all = G[tab], [, blurb] = TABS[tab], count = k => all.filter(g => category(g[0]) === k).length;
   const kinds = Object.keys(KINDS).filter(count); if (!kinds.includes(kind)) kind = '';
   const gs = kind ? all.filter(g => category(g[0]) === kind) : all;
@@ -300,24 +305,46 @@ function render() {
   out.replaceChildren(h('p', { className: 'blurb' }, blurb), chips, bulk, ...gs.slice(0, page * PAGE).map(g => groupEl(g, tab)), ...(more ? [more] : []));
 }
 
+// ---------- Whole folders ----------
+const showPath = p => p.replace(/\/\*?$/, '').split('/').join(' / ') || 'Everything';
+function pickFolder(key, on) {
+  if (on) { for (const f of [...folders]) if (!key.endsWith('*') && f.startsWith(key)) folders.delete(f); folders.add(key); } else folders.delete(key);
+  C.gone = goneWith(ITEMS, folders); result = null;
+}
+function folderView() {
+  const rows = new Map(), row = key => rows.get(key) || rows.set(key, { key, n: 0, size: 0, deeper: false, pics: [] }).get(key);
+  const keyOf = p => { const rest = p.slice(cwd.length), i = rest.indexOf('/'); return i < 0 ? cwd + '*' : cwd + rest.slice(0, i + 1); };
+  for (const r of RAW) if (r.path.startsWith(cwd)) { const w = row(keyOf(r.path)); w.n++; w.size += r.size; if (!w.key.endsWith('*') && r.path.indexOf('/', w.key.length) >= 0) w.deeper = true; }
+  for (const i of ITEMS) if (i.fp && i.kind === 'image' && i.entry.path.startsWith(cwd)) { const w = row(keyOf(i.entry.path)); if (w.pics.length < 5) w.pics.push(i); }
+  const steps = cwd.split('/').slice(0, -1), crumbs = h('div', { className: 'chips' }, ...steps.map((s, n) => { const b = h('button', { type: 'button' }, s); b.setAttribute('aria-pressed', n === steps.length - 1); b.onclick = () => { cwd = steps.slice(0, n + 1).join('/') + '/'; render(); }; return b; }));
+  const ul = h('ul', { className: 'todo' }, ...[...rows.values()].sort((a, b) => b.size - a.size).map(w => {
+    const own = folders.has(w.key), over = !own && inFolders(w.key + 'x', folders), loose = w.key.endsWith('*'), name = loose ? 'Files not in a subfolder' : w.key.slice(cwd.length, -1);
+    const b = h('button', { type: 'button', className: 'btn ' + (own || over ? 'picked' : 'quiet'), disabled: over }, own || over ? 'Selected' : 'Select everything'); b.setAttribute('aria-pressed', own || over); b.setAttribute('aria-label', (own ? 'Selected: ' : 'Select everything in ') + name);
+    b.onclick = () => { pickFolder(w.key, !own); const y = scrollY; render(); scrollTo(0, y); };
+    return h('li', {}, h('div', { className: 'meta' }, h('strong', {}, name), h('span', {}, `${plural(w.n, 'file')} · ${fmt(w.size)}`), w.pics.length ? h('div', { className: 'strip' }, ...w.pics.map(picture)) : null),
+      w.deeper ? h('button', { type: 'button', className: 'btn', onclick: () => { cwd = w.key; render(); scrollTo(0, 0); } }, 'Open') : null, b);
+  }));
+  return [h('p', { className: 'blurb' }, 'For things you don’t want at all, such as contacts’ profile photos in a Takeout export. Selecting a folder selects everything inside, including files that are not duplicates. No copy is kept unless there is another one outside the folder.'), crumbs, ul];
+}
+
 // ---------- Clean-up list ----------
-const kept = i => { const t = C.cls.get(i.id)?.find(c => !C.marks.has(c.id)); if (t) return t; for (const g of C.of.get(i.id) || []) for (const m of g) { const a = C.classOf(m).find(c => !C.marks.has(c.id)); if (a) return a; } };
+const kept = i => { const t = C.cls.get(i.id)?.find(c => !C.marks.has(c.id) && !C.gone.has(c.id)); if (t) return t; for (const g of C.of.get(i.id) || []) for (const m of g) { const a = C.classOf(m).find(c => !C.marks.has(c.id) && !C.gone.has(c.id)); if (a) return a; } };
 let result = null, moving = false;
 function listView() {
   const m = marked().sort((a, b) => b.size - a.size), out = [];
   if (result) out.push(h('div', { className: 'result', role: 'status' }, ...result.map(t => h('p', {}, t))));
-  if (!m.length) return [...out, h('p', { className: 'blurb' }, 'Nothing is marked. Mark items in the other tabs and they will appear here.')];
-  const files = filesToMove(ITEMS, C.marks), zipped = files.some(f => f.src.lho !== undefined), able = !!window.showDirectoryPicker;
+  if (!m.length && !folders.size) return [...out, h('p', { className: 'blurb' }, 'Nothing is marked. Mark items in the other tabs and they will appear here.')];
+  const files = filesToMove(ITEMS, C.marks, RAW, folders), zipped = files.some(f => f.src.lho !== undefined), able = !!window.showDirectoryPicker;
   // Chrome never lets a page change these folders themselves, only folders inside them.
   const top = files[0]?.path.split('/')[0] || '', guarded = /^(Desktop|Documents|Downloads)$/.test(top) ? top : '', windows = /Win/.test(navigator.platform);
   const direct = h('button', { type: 'button', className: guarded ? 'btn' : 'btn main', disabled: zipped || !able, onclick: () => setAside(files) }, guarded ? 'Choose a folder inside it' : 'Move marked files to one folder');
   const script = !zipped && !windows && (guarded || !able) ? h('button', { type: 'button', className: 'btn main', onclick: () => useTerminal(files, guarded) }, 'Move marked files with Terminal') : null;
   const csv = h('button', { type: 'button', className: 'btn', onclick: () => {
     const q = v => { v = String(v ?? ''); if (/^[=+\-@\t\r]/.test(v)) v = "'" + v; return '"' + v.replace(/"/g, '""') + '"'; };
-    const rows = [['Delete', 'Folder', 'Size (bytes)', 'Kept instead'], ...m.map(i => [i.name, i.dir, i.size, kept(i)?.id || 'no copy kept'])];
+    const rows = [['Delete', 'Folder', 'Size (bytes)', 'Kept instead'], ...m.map(i => [i.name, i.dir, i.size, kept(i)?.id || 'no copy kept']), ...RAW.filter(r => inFolders(r.path, folders)).map(r => [r.path.split('/').pop(), r.path.split('/').slice(0, -1).join('/'), r.size, 'whole folder selected'])];
     save('clean-up-list.csv', '\ufeff' + rows.map(r => r.map(q).join(',')).join('\r\n'), 'text/csv'); } }, 'Save as spreadsheet (CSV)');
   const what = `${plural(files.length, 'file')} will go into a new “To delete” folder, including album copies and details files that belong to them. Then you put that one folder in the Trash.`;
-  out.push(h('p', { className: 'blurb' }, zipped ? 'These files are inside ZIPs, and files can’t be taken out of a ZIP one by one. Unpack the ZIPs, choose “Scan something else”, then “Choose a folder”. Your marks are remembered.'
+  out.push(h('p', { className: 'blurb' }, zipped ? 'These files are inside ZIPs, and files can’t be taken out of a ZIP one by one. Unpack the ZIPs, choose “Scan something else”, then “Choose a folder”. Your marks are remembered, but whole folders have to be selected again.'
     : guarded && windows ? `Browsers don’t let a page change files directly in ${guarded}, only in folders inside it. Choose one of those folders to move the marked files it holds, or scan that folder on its own. ${what}`
     : guarded ? `${what} Browsers don’t let a page change files directly in ${guarded}, so use Terminal, which takes one pasted line. To avoid Terminal, choose a folder inside ${guarded}, and only the marked files in it are moved.`
     : able ? `${what} You will be asked to choose the scanned folder again and allow changes.`
@@ -332,6 +359,8 @@ function listView() {
     b.setAttribute('aria-label', 'Keep ' + i.name); b.onclick = () => { C.set([i], false); remember([i]); result = null; const y = scrollY; render(); scrollTo(0, y); };
     return h('li', {}, picture(i), h('div', { className: 'meta' }, h('strong', { title: i.id }, i.name), h('span', {}, fmt(i.size) + (i.fp ? ` · ${i.fp.w} × ${i.fp.h_}` : '') + ' · ' + where(i)), k ? h('span', {}, 'Keeping ' + k.name + (k.fp ? ` · ${k.fp.w} × ${k.fp.h_}` : '') + ' (' + where(k) + ')') : h('span', { className: 'warn' }, 'No copy will be kept')), b); }));
     more.hidden = shown >= m.length; };
+  if (folders.size) out.push(h('ul', { className: 'todo' }, ...[...folders].map(f => { const inside = RAW.filter(r => inFolders(r.path, new Set([f])));
+    return h('li', {}, h('div', { className: 'meta' }, h('strong', {}, (f.endsWith('*') ? 'Files directly in ' : 'Whole folder: ') + showPath(f)), h('span', {}, `${plural(inside.length, 'file')} · ${fmt(inside.reduce((s, r) => s + r.size, 0))}`)), h('button', { type: 'button', className: 'btn quiet', onclick: () => { pickFolder(f, false); render(); } }, 'Keep this')); })));
   add(); out.push(ul, more); return out;
 }
 const stamp = () => { const d = new Date(), z = n => String(n).padStart(2, '0'); return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())} ${z(d.getHours())}.${z(d.getMinutes())}.${z(d.getSeconds())}`; };
@@ -383,13 +412,15 @@ async function setAside(files) {
 // Takes items whose main file has left the disk out of the results.
 function forget(moved) {
   const marks = [...C.marks];
-  ITEMS = ITEMS.filter(i => !moved.has(i.entry.path));
+  ITEMS = ITEMS.filter(i => !moved.has(i.entry.path)); RAW = RAW.filter(r => !moved.has(r.path));
+  for (const f of [...folders]) if (!RAW.some(r => inFolders(r.path, new Set([f])))) folders.delete(f);
   for (const i of ITEMS) i.files = i.files.filter(f => !moved.has(f.path));
   const left = new Set(ITEMS.map(i => i.id));
   for (const k in G) G[k] = G[k].map(g => Object.assign(g.filter(i => left.has(i.id)), { sure: g.sure, by: g.by })).filter(g => g.length > 1);
   C = new Choices(G);
   const grouped = new Map(Object.values(G).flat(2).map(i => [i.id, i]));
   for (const id of marks) if (grouped.has(id)) C.set([grouped.get(id)], true, true);
+  C.gone = goneWith(ITEMS, folders);
 }
 function save(name, text, type) { const u = URL.createObjectURL(new Blob([text], { type })), a = h('a', { href: u, download: name }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 1e4); }
 let toastT; function toast(t) { const e = $('#toast'); e.textContent = t; e.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => e.hidden = true, 4000); }

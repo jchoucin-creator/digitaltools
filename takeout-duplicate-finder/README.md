@@ -11,6 +11,7 @@ For any folder, such as your Desktop, start at step 2 and choose that folder in 
 3. Unpack all the ZIP parts and choose the folder. You can also drop in the ZIPs without unpacking them, but then you can only review.
 4. Review what it found. Each tab has a button that selects everything in it. **Keep one of each** keeps the highest-resolution photo or video (or the heaviest, if the resolution is equal) and the most recently changed document.
    You can also mark every picture in a group by hand, and the page tells you that no copy will be kept.
+   **Whole folders** selects everything in a folder, duplicate or not, such as contacts' profile photos.
 5. In the clean-up list, **Move marked files to one folder** gathers them in a "To delete" folder inside the one you scanned. Check it and put it in the Trash. Browsers can't change files directly in the Desktop, Documents or Downloads folders, so for those the page saves a small script and gives you one line to paste in Terminal.
 
 This clears your disk. It does not change your Google account.
