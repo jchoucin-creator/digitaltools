@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="ca">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src blob:; style-src 'unsafe-inline'; img-src blob: data:; media-src blob:">
+<title>Ordena fotos</title>
+<style>
+:root{color-scheme:light dark;--bg:#eef0f1;--card:#fff;--ink:#1b2226;--soft:#566268;--line:#d3d9dc;--go:#0b5c6b;--goink:#fff;--del:#a8261c;--delbg:#fbe9e6;--pic:#dfe4e6}
+@media (prefers-color-scheme:dark){:root{--bg:#14191b;--card:#1f2629;--ink:#e8edef;--soft:#a3b0b5;--line:#364045;--go:#7fcbd9;--goink:#0c2329;--del:#ff9d90;--delbg:#3a201d;--pic:#2a3337}}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:1080px;margin:0 auto;padding:40px 20px 110px}
+h1{font-size:2rem;line-height:1.15;margin:0 0 .5rem;letter-spacing:-.015em;text-wrap:balance}h2{font-size:1.25rem;margin:2rem 0 .25rem}
+p{margin:.5rem 0;max-width:68ch}button,input,a{font:inherit}a{color:var(--go)}
+:focus-visible{outline:3px solid var(--go);outline-offset:2px}
+.btn{display:inline-block;border:1px solid var(--go);background:transparent;color:var(--go);border-radius:6px;padding:.5rem .9rem;cursor:pointer;text-decoration:none;white-space:nowrap}
+.btn.main{background:var(--go);color:var(--goink);font-weight:600}.btn.quiet{border-color:var(--line);color:var(--ink)}.btn:disabled{opacity:.45;cursor:default}
+#start{max-width:760px}
+ol{padding-left:1.3rem}li{margin:.35rem 0}.soft,.blurb{color:var(--soft)}
+#error{background:var(--delbg);color:var(--del);padding:12px 16px;border-radius:8px;max-width:none}
+progress{width:100%;height:12px;accent-color:var(--go);margin:12px 0}#scan{max-width:560px;padding-top:12vh}#detail{min-height:1.5em;font-variant-numeric:tabular-nums}
+header{display:flex;gap:16px;justify-content:space-between;align-items:start;flex-wrap:wrap}
+#notes{color:var(--soft);font-size:.9rem;padding-left:1.1rem;margin:.5rem 0 1.25rem}
+#tabs{display:flex;flex-wrap:wrap;gap:6px;border-bottom:1px solid var(--line);padding-bottom:12px;margin-bottom:8px}
+#tabs button{border:0;background:transparent;color:var(--ink);padding:.45rem .8rem;border-radius:6px;cursor:pointer}
+#tabs button span{margin-left:.45rem;color:var(--soft);font-variant-numeric:tabular-nums}
+#tabs button[aria-pressed=true]{background:var(--ink);color:var(--bg)}#tabs button[aria-pressed=true] span{color:inherit;opacity:.75}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}.chips button{border:1px solid var(--line);background:transparent;color:var(--ink);border-radius:99px;padding:.25rem .8rem;cursor:pointer;font-size:.9rem}.chips button[aria-pressed=true]{border-color:var(--go);color:var(--go);font-weight:600}
+.bulk{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0 18px}
+ul.group{list-style:none;margin:0 0 14px;padding:14px;background:var(--card);border-radius:10px;display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:14px}
+li.warn,li.note{grid-column:1/-1;margin:0}.warn,.meta span.warn{color:var(--del);font-weight:600}
+li.note{color:var(--soft)}.meta span.plan{color:var(--ink);font-weight:600}
+.item{margin:0;display:flex;flex-direction:column;gap:8px;min-width:0}
+.pic{border:0;padding:0;background:var(--pic);border-radius:6px;aspect-ratio:4/3;overflow:hidden;cursor:zoom-in;display:grid;place-items:center;color:var(--soft);width:100%}
+.pic img{width:100%;height:100%;object-fit:contain;min-height:0}.ext{font-weight:600}
+.meta{display:flex;flex-direction:column;font-size:.875rem;min-width:0;flex:1}.meta span{color:var(--soft);overflow-wrap:anywhere}.meta strong{overflow-wrap:anywhere;font-weight:600}
+.mark{border:1px solid var(--line);background:transparent;color:var(--ink);border-radius:6px;padding:.45rem;cursor:pointer}
+.gone .mark{background:var(--delbg);color:var(--del);border-color:var(--del);font-weight:600}.gone .pic img{opacity:.4}.gone strong{text-decoration:line-through}
+.todo{list-style:none;padding:0;margin:12px 0}.todo li{display:flex;gap:14px;align-items:center;background:var(--card);margin:0;padding:10px 14px;border-bottom:1px solid var(--line)}
+.todo .pic{width:84px;flex:none}.line{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:8px 0}code{background:var(--pic);padding:.4rem .6rem;border-radius:6px;font:.9rem ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+.strip{display:flex;gap:6px;margin-top:6px}.todo .strip .pic{width:56px}.btn.picked{background:var(--delbg);color:var(--del);border-color:var(--del);font-weight:600}.mark:disabled{cursor:default}
+.result{background:var(--card);border-left:4px solid var(--go);padding:10px 16px;margin:12px 0;overflow-wrap:anywhere}
+#foot{position:fixed;inset:auto 0 0;background:var(--card);border-top:1px solid var(--line)}#foot div{max-width:1080px;margin:0 auto;padding:12px 20px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+#toast{position:fixed;bottom:84px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:8px;width:max-content;max-width:90vw}
+dialog{border:0;border-radius:10px;background:var(--card);color:var(--ink);max-width:94vw;max-height:94vh;padding:14px}dialog::backdrop{background:rgb(0 0 0/.7)}
+.vh{display:flex;justify-content:space-between;gap:16px;align-items:center;margin-bottom:10px;overflow-wrap:anywhere}#viewer-body img,#viewer-body video{display:block;max-width:90vw;max-height:78vh}
+@media (max-width:560px){main{padding-top:24px}ul.group{grid-template-columns:1fr 1fr}.todo li{flex-wrap:wrap}}
+.step{background:var(--card);border-radius:10px;padding:18px 20px;margin:14px 0}.step h2{margin:0 0 .25rem}
+.folders{list-style:none;padding:0;margin:10px 0}.folders li{display:flex;justify-content:space-between;align-items:center;gap:12px;border-top:1px solid var(--line);padding:8px 0;margin:0}
+.link{border:0;background:none;color:var(--go);padding:0;cursor:pointer;text-decoration:underline;text-align:left}
+.month{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:26px 0 10px}.month h2{margin:0;overflow-wrap:anywhere}.tag{font-size:.8rem;border:1px solid var(--line);border-radius:99px;padding:.1rem .6rem;color:var(--soft)}.month .btn{padding:.25rem .7rem;font-size:.9rem}
+.pattern{display:flex;flex-wrap:wrap;gap:10px;align-items:center;background:var(--card);border-radius:10px;padding:12px 16px;margin:12px 0}select,input[type=month]{font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:.35rem .5rem;max-width:100%}
+.on .mark,.pick[aria-pressed=true]{background:var(--go);color:var(--goink);border-color:var(--go);font-weight:600}.off .pic img{opacity:.45}
+.pair{background:var(--card);border-radius:10px;padding:14px;margin:0 0 14px;display:grid;grid-template-columns:1fr 1fr;gap:14px}.pair .choices{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:8px}.pick{border:1px solid var(--line);background:transparent;color:var(--ink);border-radius:6px;padding:.45rem .8rem;cursor:pointer}
+.side{font-weight:600;font-size:.875rem;color:var(--soft)}.best{color:var(--go)!important;font-weight:600}.pair .pic{max-height:320px}
+.sumlist{list-style:none;padding:0;background:var(--card);border-radius:10px}.sumlist li{padding:12px 16px;margin:0;border-top:1px solid var(--line)}.sumlist li:first-child{border:0}
+@media (max-width:560px){.pair{gap:8px;padding:10px}}
+</style>
+</head>
+<body>
+<main>
+<section id="start">
+  <h1>Ordena les fotos del disc dur dins d’un sol àlbum</h1>
+  <p>Compara les carpetes d’origen amb l’àlbum general, troba què hi falta i què hi és repetit, i ho posa a la carpeta de l’any i el mes que toca.</p>
+  <p id="error" role="alert" hidden></p>
+  <p id="again-row" hidden><button class="btn" id="reuse" type="button"></button></p>
+  <div class="step"><h2>1. Àlbum general (destí)</h2><p class="soft">La carpeta on vols tenir totes les fotos, amb les seves carpetes d’any i mes.</p>
+    <ul class="folders" id="album-list"></ul><button class="btn main" id="pick-album" type="button">Tria l’àlbum</button></div>
+  <div class="step"><h2>2. Carpetes d’origen</h2><p class="soft">Les carpetes amb fotos per ordenar. En pots afegir tantes com vulguis.</p>
+    <ul class="folders" id="origin-list"></ul><button class="btn" id="pick-origin" type="button">Afegeix una carpeta</button>
+    <p><button class="link" id="pick-plain" type="button">El navegador no em deixa triar l’Escriptori, Documents o Baixades</button></p></div>
+  <button class="btn main" id="go" type="button" disabled>Analitza les fotos</button>
+  <p class="soft">Les fotos no surten d’aquest ordinador: aquesta pàgina no té accés a la xarxa. L’anàlisi no toca res. Només es mouen fitxers quan ho demanes al final, i no se n’esborra mai cap.</p>
+  <input type="file" id="dir" webkitdirectory hidden>
+</section>
+<section id="scan" hidden>
+  <h1 id="stage" aria-live="polite">Començant</h1><progress id="bar" max="1"></progress><p id="detail" class="soft"></p>
+  <p class="soft" id="scanhint"></p>
+  <button class="btn" id="cancel" type="button">Atura</button>
+</section>
+<section id="review" hidden>
+  <header><div><h1>Què hem trobat</h1><p id="scanned"></p></div><button class="btn quiet" id="again" type="button">Canvia les carpetes</button></header>
+  <ul id="notes"></ul><nav id="tabs" aria-label="Grups de fotos"></nav><div id="out"></div>
+  <div id="foot"><div><span id="sum" aria-live="polite"></span><button class="btn main" id="golist" type="button">Revisa i mou</button></div></div>
+</section>
+<section id="done" hidden><h1 id="done-title"></h1><div id="done-body"></div></section>
+</main>
+<div id="toast" role="status" hidden></div>
+<dialog id="viewer"><div class="vh"><span id="viewer-name"></span><button class="btn quiet" id="viewer-close" type="button">Tanca</button></div><div id="viewer-body"></div><div id="viewer-date" class="line"></div></dialog>
+<!-- HEIC pictures are decoded with libheif-js 1.23.7 (LGPL-3.0), unmodified. Source: https://github.com/catdad-experiments/libheif-js -->
+<script type="text/plain" id="heif-src">/*HEIF*/</script>
+<script type="text/plain" id="worker-src">/*WORKER*/</script>
+<script>/*MAIN*/</script>
+</body>
+</html>

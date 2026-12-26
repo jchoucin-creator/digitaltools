@@ -1,0 +1,526 @@
+const $ = s => document.querySelector(s);
+function h(tag, props = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) k in e && k !== 'list' ? e[k] = v : e.setAttribute(k, v);
+  e.append(...kids.flat().filter(k => k !== null && k !== undefined && k !== false)); return e;
+}
+const num = n => n.toLocaleString('ca');
+const fmt = b => b >= 1e9 ? num(+(b / 1e9).toFixed(2)) + ' GB' : b >= 1e6 ? num(+(b / 1e6).toFixed(1)) + ' MB' : num(Math.max(1, Math.round(b / 1e3))) + ' KB';
+const plural = (n, one, many = one + 's') => num(n) + ' ' + (n === 1 ? one : many);
+const vb = (n, one, many) => n === 1 ? one : many;
+const fotos = n => plural(n, 'foto o vídeo', 'fotos i vídeos');
+const show = id => { for (const s of ['start', 'scan', 'review', 'done']) $('#' + s).hidden = s !== id; scrollTo(0, 0); };
+const store = { get() { try { return JSON.parse(localStorage.getItem('ordena-fotos:tria')) || {}; } catch { return {}; } }, set(v) { try { localStorage.setItem('ordena-fotos:tria', JSON.stringify(v)); } catch {} } };
+
+// ---------- Workers and cache ----------
+let pool;
+async function startPool() {
+  try {
+    const p = workerPool();
+    await Promise.race([p.run('ping'), p.broken, new Promise((_, no) => setTimeout(() => no(new Error('no answer')), 8000))]);
+    return p;
+  } catch (e) { console.warn('Workers are blocked here, so the scan runs in the page: ' + e.message); return pagePool(); }
+}
+// Some previews and embedded pages block workers. Same jobs, one at a time, in the page.
+function pagePool() {
+  const add = code => { const s = document.createElement('script'); s.textContent = code; document.head.append(s); };
+  add($('#heif-src').textContent);
+  add(`window.ordenaRunJob = (() => { ${$('#worker-src').textContent}\nreturn runJob; })();`);
+  if (!window.ordenaRunJob) throw new Error('Aquesta previsualització bloqueja l’anàlisi. Baixa la pàgina i obre-la amb Chrome o Edge.');
+  let last = Promise.resolve(), gen = 0;
+  return { size: 1, inPage: true, clear() { gen++; }, run(op, src, max) {
+    const g = gen, job = last.then(async () => { if (g !== gen) throw new Error('stopped'); await tick(); return window.ordenaRunJob(op, src, max); });
+    last = job.catch(() => {}); return job; } };
+}
+const urlOf = blob => !pool.inPage ? URL.createObjectURL(blob) : new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = no; r.readAsDataURL(blob); });
+function workerPool() {
+  const url = URL.createObjectURL(new Blob([$('#heif-src').textContent, '\n', $('#worker-src').textContent], { type: 'text/javascript' }));
+  const n = Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 4) - 1)), idle = [], queue = [], wait = new Map();
+  let seq = 0, answered = false, fail;
+  const broken = new Promise((_, no) => { fail = no; }); broken.catch(() => {});
+  const pump = () => { while (idle.length && queue.length) { const w = idle.pop(), j = queue.shift(); wait.set(j.msg.id, { ...j, w }); w.postMessage(j.msg); } };
+  const spawn = () => {
+    const w = new Worker(url);
+    w.onmessage = ({ data }) => { answered = true; const j = wait.get(data.id); wait.delete(data.id); idle.push(w); 'ok' in data ? j.ok(data.ok) : j.no(new Error(data.err)); pump(); };
+    w.onerror = e => { e.preventDefault(); if (!answered) return fail(new Error('worker did not start')); for (const [id, j] of wait) if (j.w === w) { wait.delete(id); j.no(new Error('worker stopped')); } w.terminate(); spawn(); pump(); };
+    idle.push(w);
+  };
+  for (let i = 0; i < n; i++) spawn();
+  return { size: n, broken, clear() { queue.length = 0; }, run: (op, src, max) => new Promise((ok, no) => { queue.push({ msg: { id: ++seq, op, src, max }, ok, no }); pump(); }) };
+}
+const cache = (() => {
+  const db = new Promise(r => { try { const q = indexedDB.open('ordena-fotos', 1); q.onupgradeneeded = () => q.result.createObjectStore('r'); q.onsuccess = () => r(q.result); q.onerror = () => r(null); } catch { r(null); } });
+  const req = async (mode, f) => { const d = await db; if (!d) return; return new Promise(r => { try { const q = f(d.transaction('r', mode).objectStore('r')); q.onsuccess = () => r(q.result); q.onerror = () => r(); } catch { r(); } }); };
+  return { get: k => req('readonly', s => s.get(k)), put: (k, v) => req('readwrite', s => s.put(v, k)) };
+})();
+// The path only counts for the content key, which decides what is a duplicate. A picture's look can be reused after the file is moved.
+const cacheKey = (op, e, stamp = e.stamp, name = e.name) => [op, 1, op === 'hash' ? e.path : name, e.size, stamp].join('|');
+async function cached(op, e, arg, make = () => pool.run(op, e.src, arg)) {
+  const k = cacheKey(op, e), hit = await cache.get(k);
+  if (hit !== undefined) return hit;
+  const v = await make(); cache.put(k, v); return v;
+}
+
+// Reads a video's length and size, or its look at three moments. Only the page itself can play video, so this can't run in a worker.
+async function readVideo(e, frames) {
+  const url = URL.createObjectURL(await toBlob(e.src, 'video/mp4')), v = document.createElement('video');
+  const on = name => new Promise((ok, no) => { const t = setTimeout(() => no(new Error('no answer')), 10000); v.addEventListener(name, () => { clearTimeout(t); ok(); }, { once: true }); v.addEventListener('error', () => { clearTimeout(t); no(new Error('unsupported video')); }, { once: true }); });
+  try {
+    v.muted = true; v.preload = frames ? 'auto' : 'metadata';
+    const ready = on(frames ? 'loadeddata' : 'loadedmetadata'); v.src = url; await ready;
+    const out = { w: v.videoWidth, h_: v.videoHeight, d: v.duration };
+    if (!out.w || !isFinite(out.d)) throw new Error('unsupported video');
+    if (frames) {
+      out.f = [];
+      for (const p of [.1, .5, .9]) { const s = on('seeked'); v.currentTime = out.d * p; await s; const b = await createImageBitmap(v); out.f.push(await pool.run('frame', b)); b.close(); }
+    }
+    return out;
+  } finally { v.removeAttribute('src'); v.load(); URL.revokeObjectURL(url); }
+}
+
+// ---------- Folders ----------
+let ROOTS = { album: null, origin: [] }, rootId = 0, cancelled = false, busy = false;
+class Cancel extends Error {}
+const say = t => { $('#error').textContent = t; $('#error').hidden = !t; };
+function drawRoots() {
+  const row = (r, drop) => h('li', {}, h('span', {}, h('b', {}, r.name), r.handle ? '' : h('span', { className: 'soft' }, ' (només amb el Terminal)')), h('button', { type: 'button', className: 'btn quiet', 'aria-label': 'Treu ' + r.name, onclick: () => { drop(); drawRoots(); } }, 'Treu'));
+  $('#album-list').replaceChildren(...(ROOTS.album ? [row(ROOTS.album, () => { ROOTS.album = null; })] : []));
+  $('#origin-list').replaceChildren(...ROOTS.origin.map(r => row(r, () => { ROOTS.origin = ROOTS.origin.filter(x => x !== r); })));
+  $('#pick-album').textContent = ROOTS.album ? 'Tria’n un altre' : 'Tria l’àlbum'; $('#pick-album').className = ROOTS.album ? 'btn' : 'btn main';
+  $('#pick-origin').textContent = ROOTS.origin.length ? 'Afegeix-ne una altra' : 'Afegeix una carpeta'; $('#pick-origin').className = ROOTS.album && !ROOTS.origin.length ? 'btn main' : 'btn';
+  $('#go').disabled = !ROOTS.album || !ROOTS.origin.length;
+}
+async function addRoot(role, handle, plainFiles) {
+  const root = { id: ++rootId, role, name: handle ? handle.name : plainFiles[0].webkitRelativePath.split('/')[0], handle, plainFiles };
+  if (PACKAGE.test(root.name)) return say(`“${root.name}” és una biblioteca d’una aplicació, no una carpeta normal. Si se’n mouen fitxers, es fa malbé. Exporta’n les fotos a una carpeta i tria-la.`);
+  const others = [role === 'origin' && ROOTS.album, ...ROOTS.origin].filter(Boolean);
+  for (const o of others) if (handle && o.handle && await handle.isSameEntry(o.handle)) return say(o.role === 'album' ? `“${root.name}” ja és l’àlbum. Tria una altra carpeta.` : `“${root.name}” ja és a la llista d’origen.`);
+  say(''); if (role === 'album') ROOTS.album = root; else ROOTS.origin.push(root);
+  drawRoots();
+}
+async function pick(role) {
+  if (!window.showDirectoryPicker) return say('Aquest navegador no pot moure fitxers. Obre aquesta pàgina amb Chrome o Edge en un ordinador.');
+  let handle;
+  try { handle = await showDirectoryPicker({ id: role, mode: 'readwrite' }); }
+  catch (e) { if (e.name !== 'AbortError') say('No s’ha pogut obrir la carpeta: ' + e.message); return; }
+  await addRoot(role, handle);
+}
+
+// Chrome may ask once per folder, and wants a fresh click for each question.
+async function allow(r) {
+  if (!r.handle || !r.handle.requestPermission || await r.handle.queryPermission({ mode: 'readwrite' }) === 'granted') return;
+  let p; try { p = await r.handle.requestPermission({ mode: 'readwrite' }); } catch (e) { throw new Error(e.name === 'SecurityError' ? `Falta el permís per a “${r.name}”. Torna a prémer el botó i accepta’l.` : `No s’ha pogut obrir “${r.name}”. Comprova que el disc estigui connectat.`); }
+  if (p !== 'granted') throw new Error(`Cal que donis permís al navegador per llegir i canviar “${r.name}”.`);
+}
+
+// ---------- Scan ----------
+let ALBUM, ITEMS = [], ORIGIN = [], NOTES = [], BIN = '';
+async function each(list, width, label, weight, fn) {
+  const total = list.reduce((s, x) => s + weight(x), 0) || 1, t0 = Date.now();
+  let i = 0, did = 0, n = 0;
+  const paint = () => {
+    const f = did / total, left = (Date.now() - t0) / f * (1 - f) / 1000;
+    $('#stage').textContent = label; $('#bar').value = f;
+    $('#detail').textContent = `${num(n)} de ${num(list.length)}` + (f > .02 && left > 20 ? `, queden uns ${left > 90 ? Math.round(left / 60) + ' minuts' : Math.round(left) + ' segons'}` : '');
+  };
+  paint(); const timer = setInterval(paint, 250);
+  try { await Promise.all(Array.from({ length: width }, async () => { while (i < list.length) { if (cancelled) throw new Cancel(); const x = list[i++]; await fn(x); did += weight(x); n++; } })); }
+  finally { clearInterval(timer); }
+}
+const SIDE = /\.(aae|xmp)$/i, JUNK = /^(\.ds_store|\.localized|thumbs\.db|desktop\.ini|icon\r?)$/i;
+const isPhoto = n => (IMG.test(n) || VID.test(n)) && !n.startsWith('._');
+const skipDir = n => INTERNAL.test(n) ? 'internal' : PACKAGE.test(n) ? 'package' : /^To delete \d{4}-\d\d-\d\d /.test(n) ? 'bin' : n.startsWith('.') ? 'internal' : '';
+// Lists a folder: {dirs: [path], files: [{name, dirs, root, h, file?}], left}. `avoid` holds other chosen folders inside this one.
+async function listRoot(root, avoid) {
+  const out = { dirs: [], files: [], left: {} }, leave = k => { out.left[k] = (out.left[k] || 0) + 1; };
+  const take = (name, dirs, x) => { if (JUNK.test(name) || name.startsWith('._')) return; out.files.push({ name, dirs, root, ...x }); };
+  if (root.plainFiles) {
+    const dirs = new Map();
+    for (const f of root.plainFiles) {
+      const p = f.webkitRelativePath.split('/').slice(1), name = p.pop(), bad = p.map(skipDir).find(Boolean);
+      if (bad) { if (isPhoto(name)) leave(bad); continue; }
+      p.forEach((_, i) => dirs.set(p.slice(0, i + 1).join('/'), p.slice(0, i + 1)));
+      take(name, p, { file: f });
+    }
+    out.dirs = [...dirs.values()]; return out;
+  }
+  const walk = async (handle, path) => {
+    if (cancelled) throw new Cancel();
+    const subs = [];
+    try {
+      for await (const [name, x] of handle.entries()) {
+        if (x.kind === 'file') { take(name, path, { h: x }); continue; }
+        const bad = skipDir(name), p = [...path, name];
+        if (bad) { leave('d-' + bad); continue; }
+        if (avoid.some(a => a.join('/') === p.join('/'))) continue;
+        subs.push([x, p]);
+      }
+    } catch (e) { if (!path.length) throw new Error(`No s’ha pogut llegir “${root.name}”. Comprova que el disc estigui connectat i torna a triar la carpeta.`); leave('unreadable'); return; }
+    $('#detail').textContent = `${num(out.files.length)} fitxers a “${root.name}”`;
+    for (const [x, p] of subs) { out.dirs.push(p); await walk(x, p); }
+  };
+  await walk(root.handle, []); return out;
+}
+// Photos and videos as items, with the small files that go with them (.aae, .xmp).
+async function makeItems(list, label) {
+  const media = list.files.filter(f => isPhoto(f.name)), bad = [];
+  await each(media, 16, label, () => 1, async f => { try { f.file ||= await f.h.getFile(); f.size = f.file.size; f.stamp = 'm' + f.file.lastModified; } catch { bad.push(f); } });
+  const sides = new Map();
+  for (const f of list.files) if (SIDE.test(f.name)) { const k = [...f.dirs, plain(stemOf(f.name))].join('/'); sides.set(k, [...(sides.get(k) || []), f]); }
+  const out = [];
+  for (const f of media.sort((a, b) => VID.test(a.name) - VID.test(b.name))) {
+    if (!f.size) continue;
+    const path = [f.root.name, ...f.dirs, f.name].join('/'), id = f.root.id + ':' + path;
+    const i = { id, root: f.root, name: f.name, dirs: f.dirs, dir: f.dirs.join('/'), size: f.size, kind: IMG.test(f.name) ? 'image' : 'video', files: [f], albums: [], service: 'files', edited: false, fav: false, taken: 0, act: '',
+      entry: { path, name: f.name, size: f.size, stamp: f.stamp, src: { file: f.file } } };
+    for (const k of [plain(stemOf(f.name)), plain(f.name)]) for (const s of sides.get([...f.dirs, k].join('/')) || []) {
+      try { s.file ||= await s.h.getFile(); s.size = s.file.size; s.stamp = 'm' + s.file.lastModified; i.files.push(s); } catch {}
+      sides.delete([...f.dirs, k].join('/'));
+    }
+    out.push(i);
+  }
+  return { items: out, bad: bad.length };
+}
+const stamp = () => { const d = new Date(); return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}.${two(d.getMinutes())}.${two(d.getSeconds())}`; };
+async function scan() {
+  say(''); cancelled = false; NOTES = [];
+  const roots = [ROOTS.album, ...ROOTS.origin];
+  try {
+    if (!globalThis.crypto?.subtle || !globalThis.OffscreenCanvas) throw new Error('A aquest navegador li falta alguna cosa que l’anàlisi necessita. Obre la pàgina amb Chrome o Edge actualitzats.');
+    for (const r of roots) await allow(r);
+    show('scan'); $('#stage').textContent = 'Llegint les carpetes'; $('#bar').removeAttribute('value'); $('#detail').textContent = ''; $('#scanhint').textContent = 'Mantén aquesta pestanya oberta i al davant, i que l’ordinador no s’adormi. Si l’atures, la propera anàlisi aprofita la feina feta.';
+    pool ||= await startPool();
+    const lists = new Map();
+    for (const r of roots) {
+      const avoid = [];
+      if (r.handle) for (const o of roots) if (o !== r && o.handle) { const p = await r.handle.resolve(o.handle); if (p && p.length) avoid.push(p); }
+      
+      lists.set(r, await listRoot(r, avoid));
+    }
+    const al = lists.get(ROOTS.album); let bad = 0;
+    const learnt = learnPattern(al.dirs); ALBUM = { root: ROOTS.album, ...learnt, learned: learnt.pattern, names: new Map() };
+    for (const d of [[], ...al.dirs]) ALBUM.names.set(d.map(plain).join('/'), new Set());
+    for (const f of al.files) ALBUM.names.get(f.dirs.map(plain).join('/'))?.add(plain(f.name));
+    let r = await makeItems(al, 'Llegint l’àlbum'); const album = r.items; bad += r.bad;
+    const origin = [], jsons = [];
+    for (const o of ROOTS.origin) { r = await makeItems(lists.get(o), 'Llegint les carpetes d’origen'); origin.push(...r.items); bad += r.bad; jsons.push(...lists.get(o).files.filter(f => /\.json$/i.test(f.name))); }
+    if (!origin.length) throw new Error('No hi ha cap foto ni vídeo a les carpetes d’origen. ' + (bad ? 'Hi ha fitxers que no s’han pogut llegir: comprova que el disc estigui connectat.' : 'Tria’n unes altres.'));
+
+    // Google Takeout keeps each photo's date in a .json beside it.
+    const cars = new Map(), kd = f => f.root.id + ':' + f.dirs.join('/');
+    for (const j of jsons) cars.set(kd(j), [...(cars.get(kd(j)) || []), j]);
+    for (const [k, l] of cars) cars.set(k, sidecarIndex(l));
+    const withCar = origin.map(i => [i, cars.has(kd(i)) && findSidecar(nameForms(i.name).forms, cars.get(kd(i)))]).filter(x => x[1]);
+    await each(withCar, 8, 'Llegint les dates de Google Takeout', () => 1, async ([i, j]) => { try { const m = JSON.parse(await (j.file || await j.h.getFile()).text()); i.car = saneDate(Number(m.photoTakenTime?.timestamp) || 0); } catch {} });
+
+    const sizes = new Map(), ours = new Set();
+    for (const i of [...album, ...origin]) sizes.set(i.size, [...(sizes.get(i.size) || []), i]);
+    origin.forEach(i => ours.add(i.size));
+    const need = [...sizes].filter(([s, g]) => g.length > 1 && ours.has(s)).flatMap(x => x[1]);
+    let unread = 0;
+    await each(need, pool.size, 'Buscant còpies idèntiques', i => i.size + 1e5, async i => { try { i.hash = await cached('hash', i.entry); } catch { unread++; } });
+    // Identical files need to be looked at only once, and not at all when the album already has them.
+    const known = new Set(album.map(i => i.hash).filter(Boolean)), reps = new Map();
+    for (const i of origin) if (!i.hash || !known.has(i.hash)) { const k = i.hash || i.id; reps.set(k, [...(reps.get(k) || []), i]); }
+    const mine = [...reps.values()], pics = g => g[0].kind === 'image' && !NODECODE.test(g[0].name);
+    const albumFor = (kind, test) => mine.some(g => g[0].kind === kind) ? album.filter(i => i.kind === kind && test(i)).map(i => [i]) : [];
+    let undecoded = 0;
+    const look = async g => { try { const fp = await cached('fp', g[0].entry); g.forEach(i => { i.fp = fp; i.own = fp.t; }); } catch { undecoded += g.length; } };
+    await each(mine.filter(pics), pool.size, 'Mirant les fotos d’origen', () => 1, look);
+    await each(albumFor('image', i => !NODECODE.test(i.name)), pool.size, 'Mirant les fotos de l’àlbum', () => 1, look);
+    const dateless = mine.filter(g => !g[0].fp);
+    await each(dateless, pool.size, 'Llegint les dates', () => 1, async g => { try { const t = await cached('when', g[0].entry, g[0].name); g.forEach(i => i.own = t); } catch {} });
+    const raws = origin.filter(i => i.kind === 'image' && NODECODE.test(i.name)).length;
+
+    const clips = mine.filter(g => g[0].kind === 'video'), old = albumFor('video', () => true); let unplayed = 0;
+    await each([...clips, ...old], 2, 'Mirant els vídeos', () => 1, async g => { try { const m = await cached('vmeta', g[0].entry, 0, () => readVideo(g[0].entry, false)); g.forEach(i => i.fp = m); } catch { if (g[0].root.role === 'origin') unplayed += g.length; } });
+    const seen = [...clips, ...old].filter(g => g[0].fp).sort((a, b) => a[0].fp.d - b[0].fp.d), twin = new Set();
+    seen.forEach((g, n) => { for (let j = n + 1; j < seen.length && sameLength(g[0].fp.d, seen[j][0].fp.d); j++) if (g[0].root.role === 'origin' || seen[j][0].root.role === 'origin') { twin.add(g); twin.add(seen[j]); } });
+    await each([...twin], 2, 'Comparant vídeos de la mateixa durada', () => 1, async g => { try { const f = await cached('vframes', g[0].entry, 0, () => readVideo(g[0].entry, true)); g.forEach(i => i.fp = f); } catch { unplayed++; } });
+
+    $('#stage').textContent = 'Comparant amb l’àlbum'; $('#detail').textContent = ''; $('#bar').removeAttribute('value'); await tick();
+    for (const i of album) i.taken = i.own || 0;
+    const shots = new Map();
+    for (const i of origin) {
+      i.taken = i.own || i.car || 0; i.date = dateItem(i, { own: i.own, sidecar: i.car, disk: i.files[0].file.lastModified / 1000 });
+      i.tiny = !!(i.kind === 'image' && i.fp && Math.max(i.fp.w, i.fp.h_) <= 320);
+      const k = kd(i) + '/' + plain(stemOf(i.name)); if (i.kind === 'image' && i.date?.sure) shots.set(k, i.date);
+    }
+    for (const i of origin) if (i.kind === 'video') { const d = shots.get(kd(i) + '/' + plain(stemOf(i.name))); if (d) i.date = d; } // the moving half of a Live Photo
+    await matchItems(album, origin); if (cancelled) throw new Cancel();
+    const picked = store.get();
+    for (const o of origin) {
+      o.tab = o.state === 'new' ? (o.date?.sure && !o.tiny ? 'new' : 'undated') : o.state;
+      o.plan = suggest(o); o.act = o.state === 'new' || o.state === 'same' ? o.plan : '';
+      const p = picked[o.id.slice(o.id.indexOf(':'))]; if (p !== undefined && (p !== 'swap' || (o.match && inAlbum(o.match))) && !(p === 'move' && !o.date)) o.act = p;
+    }
+    ITEMS = album; ORIGIN = origin; BIN = 'To delete ' + stamp();
+    cache.put('folders', { album: ROOTS.album.handle, origin: ROOTS.origin.map(r => r.handle).filter(Boolean) });
+
+    const count = (l, k) => l.filter(i => i.kind === k).length;
+    $('#scanned').textContent = `Comparades ${plural(count(origin, 'image'), 'foto')} i ${plural(count(origin, 'video'), 'vídeo')} d’origen amb ${plural(count(album, 'image'), 'foto')} i ${plural(count(album, 'video'), 'vídeo')} de “${ROOTS.album.name}”.`;
+    const left = {}; for (const l of lists.values()) for (const k in l.left) left[k] = (left[k] || 0) + l.left[k];
+    const libs = (left['d-package'] || 0) + (left.package || 0);
+    if (libs) NOTES.push('No s’ha mirat dins de les biblioteques i aplicacions, com la de Fotos d’Apple, perquè si se’n mouen fitxers es fan malbé.');
+    if (left.unreadable) NOTES.push(`${plural(left.unreadable, 'carpeta', 'carpetes')} no ${vb(left.unreadable, 's’ha', 's’han')} pogut llegir i no s’han comparat.`);
+    if (bad + unread) NOTES.push(`${plural(bad + unread, 'fitxer')} no ${vb(bad + unread, 's’ha', 's’han')} pogut llegir. Si són a l’iCloud, baixa’ls primer a l’ordinador.`);
+    if (raws) NOTES.push(`${plural(raws, 'foto')} en format RAW o TIFF: només se’n troben les còpies idèntiques.`);
+    if (undecoded) NOTES.push(`${plural(undecoded, 'foto')} no ${vb(undecoded, 's’ha', 's’han')} pogut mostrar (format desconegut o malmeses). Només se’n troben les còpies idèntiques.`);
+    if (unplayed) NOTES.push(`${plural(unplayed, 'vídeo')} no ${vb(unplayed, 's’ha', 's’han')} pogut reproduir aquí. Només se’n troben les còpies idèntiques.`);
+    if (!album.length) NOTES.push('L’àlbum no té cap foto. Si no és el que esperaves, comprova que hagis triat la carpeta correcta.');
+    $('#notes').replaceChildren(...NOTES.map(n => h('li', {}, n)));
+    tab = Object.keys(TABS).find(k => ORIGIN.some(o => o.tab === k)) || 'new'; page = 1; open.clear(); show('review'); render();
+  } catch (e) {
+    pool?.clear(); show('start');
+    if (!(e instanceof Cancel)) { say(e.message); console.error(e); }
+  }
+}
+
+// ---------- Review ----------
+let tab = 'new', page = 1; const open = new Map(); // folder -> how many photos are shown
+const PAGE = 24, STEP = 12;
+const TABS = {
+  new: ['No són a l’àlbum', 'Fotos i vídeos que no hem trobat a l’àlbum, agrupats per la carpeta on aniran. Ja estan marcats per moure.'],
+  undated: ['Cal revisar el mes', 'Tampoc són a l’àlbum, però no se sap del cert quan es van fer, o són imatges molt petites. El mes proposat surt de la data del fitxer al disc, que sovint és la d’una còpia. Tria el mes i marca les que vulguis moure.'],
+  same: ['Idèntiques', 'Còpies exactes d’una foto que ja és a l’àlbum o en una altra carpeta d’origen. Ja estan marcades per apartar a la carpeta “To delete”.'],
+  version: ['Mateixa foto, altra versió', 'La mateixa foto o vídeo desat amb una altra mida o qualitat. Es proposa quedar-se la de més resolució i, si és igual, la que pesa més. No es fa res fins que ho tries.'],
+  similar: ['Semblants', 'Fotos diferents d’una de l’àlbum, però que s’hi assemblen i es van fer amb menys de dos minuts de diferència. Mira-les bé: cada una és única.'],
+};
+const ACTS = { move: 'Mou a l’àlbum', swap: 'Substitueix la de l’àlbum', aside: 'Aparta aquesta', '': 'Deixa-la on és' };
+const BY = { meta: 'data de la foto', takeout: 'data de Google Takeout', name: 'segons el nom del fitxer', folder: 'segons la carpeta on és', disk: 'data del fitxer, poc fiable', user: 'mes triat per tu' };
+const showDir = p => p.join(' / ') || 'carpeta principal';
+const monthName = d => d ? MONTHS.ca.full[d.m - 1] + " " + d.y : 'sense data';
+const pickAct = (items, act) => { const s = store.get(); for (const i of items) { i.act = act === 'swap' && !(i.match && inAlbum(i.match)) ? '' : act === 'move' && !i.date ? '' : act; s[i.id.slice(i.id.indexOf(':'))] = i.act; } store.set(s); };
+const thumbs = new Map();
+const watcher = new IntersectionObserver(es => { for (const e of es) if (e.isIntersecting) { watcher.unobserve(e.target); e.target.load(); } }, { rootMargin: '300px' });
+function picture(i) {
+  const box = h('button', { className: 'pic', type: 'button', title: 'Mira-la de prop', 'aria-label': 'Mira de prop ' + i.name, onclick: () => preview(i) });
+  if (i.kind !== 'image' || NODECODE.test(i.name)) { box.append(h('span', { className: 'ext' }, extOf(i.name).slice(1).toUpperCase())); return box; }
+  box.load = async () => {
+    if (!thumbs.has(i.id)) thumbs.set(i.id, pool.run('thumb', i.entry.src, 420).then(urlOf));
+    try { box.append(h('img', { src: await thumbs.get(i.id), alt: '' })); } catch { box.append(h('span', { className: 'ext' }, 'Sense imatge')); }
+  };
+  watcher.observe(box); return box;
+}
+async function preview(i) {
+  const d = $('#viewer'), body = $('#viewer-body'); body.replaceChildren('Obrint…'); $('#viewer-name').textContent = i.entry.path;
+  const mine = i.root.role === 'origin';
+  $('#viewer-date').replaceChildren(...(mine ? [h('label', {}, 'Mes: ', monthInput([i], () => {})), h('span', { className: 'soft' }, i.date ? BY[i.date.by] : '')] : []));
+  d.showModal(); let url;
+  try {
+    if (i.kind === 'image') { url = await urlOf(await pool.run('thumb', i.entry.src, 2400)); body.replaceChildren(h('img', { src: url, alt: i.name })); }
+    else { url = URL.createObjectURL(await toBlob(i.entry.src, 'video/mp4')); body.replaceChildren(h('video', { src: url, controls: true })); }
+  } catch { body.replaceChildren('Aquest fitxer no es pot mostrar aquí.'); }
+  d.addEventListener('close', () => { body.replaceChildren(); if (url) URL.revokeObjectURL(url); if (mine) redraw(); }, { once: true });
+}
+function monthInput(items, after) {
+  const d = items[0].date, el = h('input', { type: 'month', value: d ? `${d.y}-${two(d.m)}` : '', min: '1900-01', max: '2099-12' });
+  el.onchange = () => { const m = el.value.match(/^(\d{4})-(\d\d)$/); if (!m || +m[1] < 1900) return; for (const i of items) i.date = { y: +m[1], m: +m[2], t: 0, by: 'user', sure: true }; pickAct(items.filter(i => i.state === 'new'), 'move'); after(); };
+  return el;
+}
+const facts = i => [fmt(i.size), i.fp && `${i.fp.w} × ${i.fp.h_}`].filter(Boolean).join(' · ');
+const dated = i => i.date ? `${i.date.t && i.date.by !== 'disk' ? new Date(i.date.t * 1000).toLocaleDateString('ca', { dateStyle: 'medium' }) : monthName(i.date)} (${BY[i.date.by]})` : 'Sense data';
+const metaOf = (i, ...more) => h('div', { className: 'meta' }, h('strong', { title: i.entry.path }, i.name), h('span', {}, facts(i)), i.root.role === 'origin' ? h('span', {}, dated(i)) : i.taken ? h('span', {}, new Date(i.taken * 1000).toLocaleDateString('ca', { dateStyle: 'medium' })) : null, h('span', {}, (i.root.role === 'origin' ? 'Origen: ' : 'Àlbum: ') + showDir([...(i.root.role === 'origin' ? [i.root.name] : []), ...i.dirs])), ...more);
+// One origin photo with a two-way button: do the tab's action, or leave it.
+function card(i, act, after, month) {
+  const li = h('li', { className: 'item' });
+  const draw = () => {
+    const on = i.act === act; li.className = 'item ' + (act === 'aside' ? (on ? 'gone' : '') : on ? 'on' : 'off');
+    const tags = [i.tiny && 'imatge molt petita', i.twins && `${i.twins + 1} còpies a l’origen`, i.files.length > 1 && 'amb fitxer d’edició'].filter(Boolean);
+    const b = h('button', { type: 'button', className: 'mark', 'aria-pressed': on, onclick: () => { pickAct([i], on ? '' : act); draw(); after(); } }, on ? (act === 'aside' ? 'S’apartarà' : 'Es mourà') : 'Es queda on és');
+    const goes = month && i.date ? h('span', { className: 'plan' }, 'Aniria a ' + showDir(monthDir(ALBUM, i.date.y, i.date.m).path)) : null;
+    li.replaceChildren(li.pic ||= picture(i), metaOf(i, i.state === 'same' ? h('span', { className: 'plan' }, 'Es queda: ' + showDir([i.match.root.name, ...i.match.dirs, i.match.name])) : null, goes, tags.length ? h('span', {}, tags.join(', ')) : null), month ? monthInput([i], () => { draw(); after(); }) : '', b);
+  };
+  draw(); return li;
+}
+function pairEl(o) {
+  const el = h('div', { className: 'pair' }), m = o.match, home = inAlbum(m), pa = pixels(o), pb = pixels(m);
+  const tag = q => q === 1 ? h('span', { className: 'best' }, Math.abs(pa - pb) > Math.max(pa, pb) * .01 ? 'Millor resolució' : 'Mateixa resolució, pesa més') : null;
+  const side = (i, t, q) => h('div', { className: 'item' }, h('span', { className: 'side' }, t), picture(i), metaOf(i, tag(q)));
+  const l = side(o, 'A l’origen', o.quality), r = side(m, home ? 'A l’àlbum' : 'Una altra còpia a l’origen', -o.quality), c = h('div', { className: 'choices', role: 'group', 'aria-label': 'Què en fem' });
+  const draw = () => { c.replaceChildren(...Object.entries(ACTS).filter(([k]) => (k !== 'swap' || home) && (k !== 'move' || o.date)).map(([k, t]) => h('button', { type: 'button', className: 'pick', 'aria-pressed': o.act === k, onclick: () => { pickAct([o], k); draw(); totals(); } }, (k === 'move' ? (o.state === 'version' ? 'Mou-la també a l’àlbum' : t) : t) + (k && k === o.plan ? ' (proposta)' : '')))); };
+  draw();
+  el.append(l, r, ...(o.state === 'version' && !o.quality ? [h('p', { className: 'soft', style: 'grid-column:1/-1;margin:0' }, 'No queda clar quina és millor: tenen la mateixa resolució i un pes semblant, o són de formats diferents.')] : []), c); return el;
+}
+function patternBar() {
+  const p = ALBUM.pattern, L = ALBUM.learned, ex = q => fill([q.yearTpl, q.monthTpl].filter(Boolean).join(' / '), q, 2024, 7);
+  const opts = [L, ...PRESETS.map(([y, m]) => ({ ...L, prefix: L.prefix, yearTpl: y, monthTpl: m, preset: true })).filter(q => q.yearTpl !== L.yearTpl || q.monthTpl !== L.monthTpl)];
+  const sel = h('select', { 'aria-label': 'Ordre de les carpetes' }, ...opts.map((q, n) => h('option', { value: n, selected: q.yearTpl === p.yearTpl && q.monthTpl === p.monthTpl }, ex(q) + (n ? '' : L.seen ? ' (com ara a l’àlbum)' : ' (per defecte)'))));
+  sel.onchange = () => { ALBUM.pattern = opts[sel.value]; ALBUM.memo = null; redraw(); };
+  return h('div', { className: 'pattern' }, h('label', {}, 'Carpetes d’any i mes: ', sel), h('span', { className: 'soft' }, L.seen ? `Seguim l’ordre de ${plural(L.seen, 'carpeta', 'carpetes')} de l’àlbum. L’exemple és juliol del 2024.` : 'L’àlbum no té carpetes de mes que puguem reconèixer. Tria com les vols. L’exemple és juliol del 2024.'));
+}
+const chosen = () => ORIGIN.filter(o => o.act);
+function totals() {
+  const c = chosen(), n = k => c.filter(o => o.act === k).length, parts = [n('move') && `${num(n('move'))} per moure a l’àlbum`, n('swap') && `${num(n('swap'))} per substituir`, n('aside') && `${num(n('aside'))} per apartar`].filter(Boolean);
+  $('#sum').textContent = parts.length ? parts.join(', ') : 'Encara no hi ha res marcat'; $('#golist').disabled = !c.length;
+}
+const redraw = () => { const y = scrollY; render(); scrollTo(0, y); };
+function monthGroups(list) {
+  const g = new Map();
+  for (const o of list) { const d = monthDir(ALBUM, o.date.y, o.date.m), k = d.path.join('/'); if (!g.has(k)) g.set(k, { k, d, items: [], at: o.date.y * 100 + o.date.m }); g.get(k).items.push(o); }
+  return [...g.values()].sort((a, b) => b.at - a.at);
+}
+function section(key, title, tags, items, act, month) {
+  const box = h('div', {}), n = Math.max(STEP, open.get(key) || 0), some = items.some(i => i.act === act), all = items.every(i => i.act === act);
+  const btn = (t, f, off) => h('button', { type: 'button', className: 'btn quiet', disabled: off, onclick: () => { f(); redraw(); } }, t);
+  box.append(h('div', { className: 'month' }, h('h2', {}, title), ...tags.map(t => h('span', { className: 'tag' }, t)), btn('Marca-les totes', () => pickAct(items, act), all), btn('Cap', () => pickAct(items, ''), !some), ...(month ? [h('label', {}, 'Totes al mes: ', monthInput(items, redraw))] : [])),
+    h('ul', { className: 'group' }, ...items.slice(0, n).map(i => card(i, act, totals, month))));
+  if (items.length > n) box.append(h('button', { type: 'button', className: 'btn', onclick: () => { open.set(key, n + 48); redraw(); } }, `Mostra’n més (en queden ${num(items.length - n)})`));
+  return box;
+}
+function render() {
+  watcher.disconnect();
+  const tabBtn = (k, t, n) => h('button', { type: 'button', 'aria-pressed': tab === k, onclick: () => { tab = k; page = 1; render(); } }, t, n === undefined ? '' : h('span', {}, num(n)));
+  $('#tabs').replaceChildren(...Object.entries(TABS).map(([k, [t]]) => tabBtn(k, t, ORIGIN.filter(o => o.tab === k).length)), tabBtn('go', 'Revisa i mou'));
+  totals(); $('#golist').hidden = tab === 'go';
+  const out = $('#out'); if (tab === 'go') return out.replaceChildren(...goView());
+  const list = ORIGIN.filter(o => o.tab === tab), els = [h('p', { className: 'blurb' }, TABS[tab][1])];
+  if (!list.length) return out.replaceChildren(h('p', { className: 'blurb' }, 'No n’hi ha cap.'));
+  const bulk = (...b) => els.push(h('div', { className: 'bulk' }, ...b.filter(Boolean).map(([t, f, main]) => h('button', { type: 'button', className: 'btn ' + (main ? 'main' : 'quiet'), onclick: () => { f(); redraw(); } }, t))));
+  let groups = [];
+  if (tab === 'new') { els.push(patternBar()); bulk(['Marca-ho tot', () => pickAct(list, 'move'), true], ['No marquis res', () => pickAct(list, '')]); groups = monthGroups(list).map(g => () => section(g.k, showDir(g.d.path), [fotos(g.items.length), g.d.isNew && 'carpeta nova'].filter(Boolean), g.items, 'move')); }
+  if (tab === 'undated') {
+    els.push(patternBar()); const by = new Map(); for (const o of list) { const k = o.root.id + ':' + o.dir; by.set(k, [...(by.get(k) || []), o]); }
+    groups = [...by].map(([k, l]) => () => section('u' + k, showDir([l[0].root.name, ...l[0].dirs]), [fotos(l.length)], l, 'move', true));
+  }
+  if (tab === 'same') { bulk(['Aparta-les totes', () => pickAct(list, 'aside'), true], ['No apartis res', () => pickAct(list, '')]); const n = page * PAGE * 2; els.push(h('ul', { className: 'group' }, ...list.slice(0, n).map(i => card(i, 'aside', totals)))); more(list.length - n); }
+  if (tab === 'version') {
+    list.sort((a, b) => (b.plan === 'swap') - (a.plan === 'swap') || !b.plan - !a.plan);
+    const sw = list.filter(o => o.plan === 'swap'), as = list.filter(o => o.plan === 'aside');
+    els.push(h('p', { className: 'blurb' }, `A l’origen n’hi ha ${num(sw.length)} de millors que les de l’àlbum i ${num(as.length)} que es poden apartar. En substituir-ne una, la de l’àlbum va a “To delete”.`));
+    bulk(['Accepta totes les propostes', () => list.forEach(o => pickAct([o], o.plan)), true], sw.length && ['Només substitueix les pitjors', () => { pickAct(list, ''); pickAct(sw, 'swap'); }], ['Treu la selecció', () => pickAct(list, '')]);
+  }
+  if (tab === 'similar') bulk(['Mou-les totes a l’àlbum', () => pickAct(list, 'move')], ['Aparta-les totes', () => pickAct(list, 'aside')], ['Treu la selecció', () => pickAct(list, '')]);
+  if (tab === 'version' || tab === 'similar') { const n = page * PAGE; els.push(...list.slice(0, n).map(pairEl)); more(list.length - n); }
+  if (groups.length) { const n = page * PAGE; els.push(...groups.slice(0, n).map(g => g())); more(groups.length - n, 'carpetes'); }
+  function more(left, what = '') { if (left > 0) els.push(h('p', {}, h('button', { type: 'button', className: 'btn', onclick: () => { page++; redraw(); } }, `Mostra’n més (en queden ${num(left)}${what && ' ' + what})`))); }
+  out.replaceChildren(...els);
+}
+
+// ---------- Review and move ----------
+const handled = () => [ROOTS.album, ...ROOTS.origin];
+const usedRoots = ops => handled().filter(r => ops.some(o => [...o.files, ...(o.out || [])].some(x => x.f.root === r || x.root === r)));
+const bytesOf = ops => ops.reduce((s, o) => s + o.files.reduce((t, x) => t + x.f.size, 0), 0);
+function goView() {
+  const ops = planMoves(chosen(), ALBUM, ALBUM.names, BIN), of = k => ops.filter(o => o.kind === k), mv = of('move'), sw = of('swap'), as = of('aside');
+  if (!ops.length) return [h('p', { className: 'blurb' }, 'No hi ha res marcat. Marca fotos a les altres pestanyes.')];
+  const fresh = [...new Set(mv.filter(o => o.isNew).map(o => showDir(o.files[0].path.slice(0, -1))))].sort(), direct = usedRoots(ops).every(r => r.handle), win = /Win/.test(navigator.platform);
+  const li = (n, ...t) => n ? h('li', {}, ...t) : null;
+  const lost = as.filter(o => o.item.state !== 'new' && !o.keep).length;
+  const items = [
+    li(mv.length, h('b', {}, fotos(mv.length)), ` ${vb(mv.length, 'anirà', 'aniran')} a “${ROOTS.album.name}”, a ${plural(new Set(mv.map(o => o.files[0].path.slice(0, -1).join('/'))).size, 'carpeta', 'carpetes')} de mes (${fmt(bytesOf(mv))}).`),
+    li(fresh.length, `${vb(fresh.length, 'Es crearà', 'Es crearan')} ${plural(fresh.length, 'carpeta', 'carpetes')}: ${fresh.slice(0, 12).join('; ')}${fresh.length > 12 ? '…' : ''}.`),
+    li(sw.length, h('b', {}, fotos(sw.length)), vb(sw.length, ' substituirà', ' substituiran') + ' una versió pitjor de l’àlbum. La que hi havia va a “To delete”.'),
+    li(as.length, h('b', {}, fotos(as.length)), ` ${vb(as.length, 's’apartarà', 's’apartaran')} a la carpeta “${BIN}”, dins de cada carpeta d’origen (${fmt(bytesOf(as))}).`),
+    li(lost, h('span', { className: 'warn' }, `De ${fotos(lost)} no en quedarà cap còpia fora de “To delete”, perquè les has apartades totes.`)),
+  ].filter(Boolean);
+  const now = h('button', { type: 'button', className: 'btn main', onclick: () => runMoves(ops) }, 'Mou-ho ara'), term = h('button', { type: 'button', className: direct ? 'btn' : 'btn main', onclick: () => useTerminal(ops) }, 'Mou-ho amb el Terminal');
+  const csv = h('button', { type: 'button', className: 'btn quiet', onclick: () => {
+    const q = v => { v = String(v ?? ''); if (/^[=+\-@\t\r]/.test(v)) v = "'" + v; return '"' + v.replace(/"/g, '""') + '"'; };
+    save('moviments.csv', '\ufeff' + [['Acció', 'Fitxer', 'Va a', 'Mida (bytes)'], ...ops.flatMap(o => [...(o.out || []).map(x => ['Aparta', x]), ...o.files.map(x => [o.kind === 'aside' ? 'Aparta' : 'Mou', x])].map(([a, x]) => [a, [x.f.root.name, ...x.f.dirs, x.f.name].join('/'), [x.root.name, ...x.path].join('/'), x.f.size]))].map(r => r.map(q).join(';')).join('\r\n'), 'text/csv'); } }, 'Desa la llista (CSV)');
+  return [h('p', { className: 'blurb' }, 'Això és el que es farà. No s’esborra ni se sobreescriu cap fitxer: si un nom ja existeix, s’hi afegeix un número.'), h('ul', { className: 'sumlist' }, ...items),
+    h('div', { className: 'bulk' }, direct ? now : null, win ? null : term, csv),
+    h('p', { className: 'soft' }, (direct ? '“Mou-ho ara” ho fa des d’aquí i després ho podràs desfer. En alguns discos el Finder pot mostrar la data d’avui com a data de modificació, però la data de la foto no canvia. ' : win ? 'El navegador no pot canviar aquestes carpetes. Torna a triar-les amb el botó “Afegeix una carpeta”. ' : 'El navegador no pot canviar alguna d’aquestes carpetes, i per això cal el Terminal. ') + (win ? '' : 'El Terminal conserva sempre la data dels fitxers, però no es pot desfer des d’aquí.')), h('div', { id: 'terminal' })];
+}
+async function dirAt(root, parts, create) {
+  let d = root.handle;
+  for (let i = 0; i < parts.length; i++) {
+    let next; try { next = await d.getDirectoryHandle(parts[i]); } catch (e) { if (!create || e.name !== 'NotFoundError') throw e; next = await d.getDirectoryHandle(parts[i], { create: true }); create.push({ root, path: parts.slice(0, i + 1) }); }
+    d = next;
+  }
+  return d;
+}
+const sizeAt = async (dir, name) => { try { return (await (await dir.getFileHandle(name)).getFile()).size; } catch (e) { if (e.name === 'NotFoundError') return -1; if (e.name === 'TypeMismatchError') return -2; throw e; } };
+// Moves one file and returns its new date. The original goes only when the whole file is in its new place. Never overwrites.
+async function moveOne(from, to, size, stampWas, made) {
+  const fd = await dirAt(from.root, from.path.slice(0, -1)), fn = from.path[from.path.length - 1], hnd = await fd.getFileHandle(fn), f = await hnd.getFile();
+  if (f.size !== size || (stampWas && 'm' + f.lastModified !== stampWas)) throw new Error('ha canviat des de l’anàlisi');
+  const td = await dirAt(to.root, to.path.slice(0, -1), made), tn = to.path[to.path.length - 1];
+  if (await sizeAt(td, tn) !== -1) throw new Error('ja hi ha un fitxer amb aquest nom');
+  if (hnd.move) try { await hnd.move(td, tn); } catch (e) { console.warn('move: ' + e.message); }
+  let there = await sizeAt(td, tn);
+  if (await sizeAt(fd, fn) === size) { // still here, so the browser couldn't move it in one step: copy, check, remove
+    if (there >= 0) await td.removeEntry(tn); // ours: the name was free a moment ago
+    try {
+      const out = await td.getFileHandle(tn, { create: true }), w = await out.createWritable();
+      await (await (await fd.getFileHandle(fn)).getFile()).stream().pipeTo(w);
+      there = await sizeAt(td, tn); if (there !== size) throw new Error('la còpia ha quedat incompleta');
+    } catch (e) { await td.removeEntry(tn).catch(() => {}); throw e; }
+    await fd.removeEntry(fn);
+  } else if (there !== size) throw new Error('no s’ha pogut comprovar el fitxer mogut');
+  return 'm' + (await (await td.getFileHandle(tn)).getFile()).lastModified;
+}
+const WHY = e => /NoModification|NotAllowed|Security/.test(e.name) ? 'el disc o la carpeta no permet canvis' : e.name === 'NotFoundError' ? 'ja no hi és' : e.name === 'QuotaExceededError' ? 'no hi ha prou espai al disc' : e.message;
+async function runMoves(ops) {
+  if (busy) return;
+  try { for (const r of usedRoots(ops)) await allow(r); } catch (e) { return toast(e.message); }
+  busy = true; cancelled = false; show('scan'); $('#scanhint').textContent = 'No desconnectis el disc ni tanquis la pestanya. Si ho atures, el que ja s’ha mogut es queda al seu lloc nou.';
+  const log = [], made = [], failed = [], n = { move: 0, swap: 0, aside: 0 }; let inARow = 0, stop = '';
+  const go = async x => { const from = { root: x.f.root, path: [...x.f.dirs, x.f.name] }, to = { root: x.root, path: x.path }; const now = await moveOne(from, to, x.f.size, x.f.stamp, made); log.push({ from, to, size: x.f.size, now }); return now; };
+  const back = async x => { const l = log.pop(); await moveOne(l.to, l.from, l.size, null, []); };
+  try {
+    await each(ops, 1, 'Movent fitxers', bytesOfOne, async o => {
+      try {
+        if (o.keep) { const k = o.keep; if (await sizeAt(await dirAt(k.root, k.dirs), k.name) !== k.size) throw new Error('no trobo la còpia que s’havia de quedar'); }
+        let parked = 0;
+        for (const x of o.out || []) { await go(x); parked++; }
+        let now;
+        try { now = await go(o.files[0]); } catch (e) { while (parked--) await back(); throw e; } // put the album's own copy back
+        n[o.kind]++; inARow = 0;
+        const e = o.item.entry, name = o.files[0].path[o.files[0].path.length - 1];
+        if (o.kind !== 'aside') for (const op of ['fp', 'vmeta', 'vframes', 'when']) { const v = await cache.get(cacheKey(op, e)); if (v !== undefined) cache.put(cacheKey(op, e, now, name), v); }
+        for (const x of o.files.slice(1)) try { await go(x); } catch (e) { failed.push(x.f.name + ': ' + WHY(e)); }
+      } catch (e) {
+        failed.push(o.item.entry.path + ': ' + WHY(e));
+        if (++inARow >= 8) { stop = 'S’ha aturat perquè han fallat massa fitxers seguits. Comprova que el disc estigui connectat i que s’hi pugui escriure: un Mac no pot escriure en discos NTFS.'; cancelled = true; }
+      }
+    });
+  } catch (e) { if (!(e instanceof Cancel)) stop = 'Alguna cosa ha anat malament: ' + e.message; else if (!stop) stop = 'L’has aturat abans d’acabar. La resta de fitxers no s’han tocat.'; }
+  busy = false; finish(n, failed, stop, log, made);
+}
+const bytesOfOne = o => bytesOf([o]) + 1e5;
+function finish(n, failed, stop, log, made) {
+  const binned = [...new Set(log.filter(l => l.to.path[0] === BIN).map(l => l.to.root.name))], total = n.move + n.swap + n.aside;
+  $('#done-title').textContent = total ? 'Fet' : 'No s’ha mogut res';
+  const undo = h('button', { type: 'button', className: 'btn', onclick: () => undoAll(log, made) }, 'Desfés-ho tot');
+  $('#done-body').replaceChildren(...[
+    stop && h('p', { className: 'warn' }, stop),
+    n.move ? h('p', {}, `${fotos(n.move)} ${vb(n.move, 'mogut', 'moguts')} a “${ROOTS.album.name}”.`) : null,
+    n.swap ? h('p', {}, `${fotos(n.swap)} ${vb(n.swap, 'ha', 'han')} substituït una versió pitjor.`) : null,
+    n.aside ? h('p', {}, `${fotos(n.aside)} ${vb(n.aside, 'apartat', 'apartats')}.`) : null,
+    binned.length ? h('div', { className: 'result' }, h('p', {}, `Mira la carpeta “${BIN}” dins de ${binned.map(b => '“' + b + '”').join(', ')}. Quan ho tinguis clar, llença-la a la Paperera i buida-la amb el disc connectat. L’espai no s’allibera fins llavors.`)) : null,
+    failed.length ? h('details', { open: failed.length < 6 }, h('summary', {}, `${plural(failed.length, 'fitxer')} sense moure`), h('ul', {}, ...failed.slice(0, 200).map(f => h('li', {}, f)))) : null,
+    h('div', { className: 'bulk' }, h('button', { type: 'button', className: 'btn main', onclick: scan }, 'Torna a analitzar'), log.length ? undo : null, h('button', { type: 'button', className: 'btn quiet', onclick: () => { show('start'); } }, 'Canvia les carpetes')),
+    log.length ? h('p', { className: 'soft' }, 'Només es pot desfer des d’aquí mentre no tanquis aquesta pàgina ni tornis a analitzar.') : null].filter(Boolean));
+  show('done');
+}
+async function undoAll(log, made) {
+  busy = true; cancelled = false; show('scan'); $('#scanhint').textContent = 'No desconnectis el disc ni tanquis la pestanya.';
+  const failed = [], left = []; let n = 0;
+  try { await each([...log].reverse(), 1, 'Tornant els fitxers al seu lloc', l => l.size + 1e5, async l => { try { await moveOne(l.to, l.from, l.size, l.now, []); n++; } catch (e) { failed.push(l.to.path.join('/') + ': ' + WHY(e)); left.unshift(l); } }); } catch (e) { if (!(e instanceof Cancel)) failed.push(e.message); else left.unshift(...log.slice(0, log.length - n - left.length)); }
+  for (const d of made.reverse()) try { await (await dirAt(d.root, d.path.slice(0, -1))).removeEntry(d.path[d.path.length - 1]); } catch {} // only removes folders this move made and that are empty again
+  busy = false; finish({ move: 0, swap: 0, aside: 0 }, failed, '', left, made); $('#done-title').textContent = `Desfet: ${plural(n, 'fitxer')} ${vb(n, 'tornat', 'tornats')} al seu lloc`;
+}
+function useTerminal(ops) {
+  const roots = usedRoots(ops), ids = new Map(roots.map((r, i) => [r, i + 1])); roots.forEach(r => { r.id = ids.get(r); });
+  const name = `ordena-fotos-${stamp().replace(/ /g, '-')}.sh`, line = `bash ~/Downloads/${name}`;
+  save(name, moveScript(ops, roots), 'text/x-shellscript');
+  $('#terminal').replaceChildren(h('div', { className: 'result' }, h('p', {}, 'S’ha desat un fitxer amb els moviments a Baixades. Ara obre el Terminal, enganxa-hi aquesta línia i prem Retorn. Si no troba una carpeta, et demanarà que l’hi arrosseguis des del Finder.'), h('div', { className: 'line' }, h('code', {}, line), h('button', { type: 'button', className: 'btn', onclick: async () => { try { await navigator.clipboard.writeText(line); toast('Copiat'); } catch { toast('Selecciona la línia i copia-la a mà.'); } } }, 'Copia la línia')), h('p', {}, 'Si el navegador desa les baixades en un altre lloc, canvia ~/Downloads per aquella carpeta. Quan acabi, torna a analitzar per comprovar-ho.'), h('button', { type: 'button', className: 'btn quiet', onclick: scan }, 'Torna a analitzar')));
+}
+function save(name, text, type) { const u = URL.createObjectURL(new Blob([text], { type })), a = h('a', { href: u, download: name }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 1e4); }
+let toastT; function toast(t) { const e = $('#toast'); e.textContent = t; e.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => e.hidden = true, 4000); }
+
+// ---------- Wiring ----------
+$('#pick-album').onclick = () => pick('album'); $('#pick-origin').onclick = () => pick('origin');
+$('#pick-plain').onclick = () => $('#dir').click();
+$('#dir').onchange = async e => { const l = [...e.target.files]; e.target.value = ''; if (l.length) await addRoot('origin', null, l); else say('El navegador no ha passat cap fitxer d’aquesta carpeta. En un Mac, mira Configuració del Sistema, Privacitat i seguretat, Fitxers i carpetes.'); };
+$('#go').onclick = scan; $('#cancel').onclick = () => { cancelled = true; };
+$('#again').onclick = () => show('start'); $('#golist').onclick = () => { tab = 'go'; render(); scrollTo(0, 0); };
+$('#viewer-close').onclick = () => $('#viewer').close();
+addEventListener('beforeunload', e => { if (busy) e.preventDefault(); });
+drawRoots();
+cache.get('folders').then(f => {
+  if (!f || !f.album || !f.origin?.length || ROOTS.album) return;
+  $('#reuse').textContent = `Fes servir les de l’última vegada: ${f.album.name} i ${f.origin.map(o => o.name).join(', ')}`; $('#again-row').hidden = false;
+  $('#reuse').onclick = async () => { ROOTS = { album: null, origin: [] }; await addRoot('album', f.album); for (const o of f.origin) await addRoot('origin', o); $('#again-row').hidden = true; };
+});
