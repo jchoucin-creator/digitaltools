@@ -472,7 +472,7 @@ function partBar() {
   const nx = nextPart(), all = ORIGIN.length, seen = ORIGIN.filter(o => o.seen).length, did = STATS.move + STATS.swap + STATS.aside;
   return [h('div', { className: 'line' }, h('label', {}, h('b', {}, 'Part: '), sel), nx ? h('button', { type: 'button', className: 'btn', onclick: () => enter(nx.k) }, `Següent: ${nx.t}`) : null,
     seen ? h('label', {}, h('input', { type: 'checkbox', checked: showSeen, onchange: e => { showSeen = e.target.checked; page = 1; render(); } }), ` Mostra les ja revisades (${num(seen)})`) : null),
-  h('span', { className: 'soft' }, `Queden ${fotos(left(''))} per revisar.` + (MODE === 'sort' ? (STATS.sort ? ` Fins ara: ${plural(STATS.sort, 'ordenada', 'ordenades')}.` : '') : did ? ` Fins ara: ${num(STATS.move)} a l’àlbum, ${num(STATS.swap)} substituïdes i ${num(STATS.aside)} apartades.` : '') + ' Pots plegar quan vulguis: tot queda desat en aquest navegador.')];
+  h('span', { className: 'soft' }, `Queden ${fotos(left(''))} per revisar.` + (MODE === 'sort' ? (STATS.sort ? ` Fins ara: ${plural(STATS.sort, 'ordenada', 'ordenades')}.` : '') : did ? ` Fins ara: ${num(STATS.move)} a l’àlbum, ${num(STATS.swap)} substituïdes i ${num(STATS.aside)} a “To delete”.` : '') + ' Pots plegar quan vulguis: tot queda desat en aquest navegador.')];
 }
 
 let tab = 'new', page = 1; const open = new Map(); // folder -> how many photos are shown
@@ -480,16 +480,15 @@ const PAGE = 24, STEP = 12;
 const TABS = {
   new: ['No són a l’àlbum', 'Fotos i vídeos que no hem trobat a l’àlbum, agrupats per la carpeta on aniran. Ja estan marcats per moure.'],
   undated: ['Cal revisar el mes', 'Tampoc són a l’àlbum, però no se sap del cert quan es van fer, o són imatges molt petites. El mes proposat surt de la data del fitxer al disc, que sovint és la d’una còpia. Tria el mes i marca les que vulguis moure.'],
-  same: ['Idèntiques', 'Còpies exactes d’una foto que ja és a l’àlbum o en una altra carpeta d’origen. Ja estan marcades per apartar a la carpeta “To delete”.'],
-  version: ['Mateixa foto, altra versió', 'La mateixa foto o vídeo desat amb una altra mida o qualitat. Es proposa quedar-se la de més resolució i, si és igual, la que pesa més. No es fa res fins que ho tries.'],
-  similar: ['Semblants', 'Fotos diferents d’una de l’àlbum, però que s’hi assemblen i es van fer amb menys de dos minuts de diferència. Mira-les bé: cada una és única.'],
+  same: ['Idèntiques', 'Còpies exactes d’una foto que ja és a l’àlbum o en una altra carpeta d’origen. Ja estan marcades per anar a la carpeta “To delete”. L’altra còpia es queda.'],
+  version: ['Mateixa foto, altra versió', 'La mateixa foto o vídeo desat amb una altra mida o qualitat. Es proposa quedar-se la de més resolució i, si és igual, la que pesa més. Tria quina et quedes: sota de cada foto veuràs què li passarà. L’altra va a la carpeta “To delete”, no s’esborra.'],
+  similar: ['Semblants', 'Fotos diferents d’una de l’àlbum, però que s’hi assemblen i es van fer amb menys de dos minuts de diferència. Mira-les bé, perquè cada una és única. Sota de cada foto veuràs què li passarà segons el que triïs.'],
 };
 const SORTTABS = {
   new: ['Per ordenar', 'Fotos i vídeos agrupats per la carpeta d’any i mes on aniran, dins de la seva mateixa carpeta d’origen. Ja estan marcats per moure.'],
   undated: ['Cal triar el mes', 'No se sap del cert quan es van fer. El mes proposat surt de la data del fitxer al disc, que sovint és la d’una còpia. Tria el mes i marca les que vulguis ordenar.'],
 };
 const tabsNow = () => MODE === 'sort' ? SORTTABS : TABS;
-const ACTS = { move: 'Mou a l’àlbum', swap: 'Substitueix la de l’àlbum', aside: 'Aparta aquesta', '': 'Deixa-la on és' };
 const BY = { meta: 'data de la foto', takeout: 'data de Google Takeout', name: 'segons el nom del fitxer', folder: 'segons la carpeta on és', disk: 'data del fitxer, poc fiable', user: 'mes triat per tu' };
 const showDir = p => p.join(' / ') || 'carpeta principal';
 const ofDate = d => d.m ? (/^[ao]/.test(MONTHS.ca.full[d.m - 1]) ? 'd’' : 'de ') + monthName(d) : 'del ' + d.y;
@@ -531,20 +530,28 @@ function card(i, act, after, month) {
   const draw = () => {
     const on = i.act === act; li.className = 'item ' + (act === 'aside' ? (on ? 'gone' : '') : on ? 'on' : 'off');
     const tags = [i.tiny && 'imatge molt petita', i.twins && `${i.twins + 1} còpies a l’origen`, i.files.length > 1 && 'amb fitxer d’edició'].filter(Boolean);
-    const b = h('button', { type: 'button', className: 'mark', 'aria-pressed': on, onclick: () => { pickAct([i], on ? '' : act); draw(); after(); } }, on ? (act === 'aside' ? 'S’apartarà' : 'Es mourà') : 'Es queda on és');
+    const b = h('button', { type: 'button', className: 'mark', 'aria-pressed': on, onclick: () => { pickAct([i], on ? '' : act); draw(); after(); } }, on ? (act === 'aside' ? 'Anirà a “To delete”' : 'Es mourà') : 'Es queda on és');
     const goes = month && canGo(i) ? h('span', { className: 'plan' }, 'Aniria a ' + showDir(goesTo(i))) : null;
     li.replaceChildren(li.pic ||= picture(i), metaOf(i, i.state === 'same' ? h('span', { className: 'plan' }, 'Es queda: ' + showDir([i.match.root.name, ...i.match.dirs, i.match.name])) : null, goes, tags.length ? h('span', {}, tags.join(', ')) : null), month ? monthInput([i], () => { draw(); after(); }) : '', b);
   };
   draw(); return li;
 }
+// Two photos side by side. Each choice says which one stays, and under each photo it says what will happen to it.
 function pairEl(o) {
   const el = h('div', { className: 'pair' }), m = o.match, home = inAlbum(m), pa = pixels(o), pb = pixels(m);
   const tag = q => q === 1 ? h('span', { className: 'best' }, Math.abs(pa - pb) > Math.max(pa, pb) * .01 ? 'Millor resolució' : 'Mateixa resolució, pesa més') : null;
-  const side = (i, t, q) => h('div', { className: 'item' }, h('span', { className: 'side' }, t), picture(i), metaOf(i, tag(q)));
-  const l = side(o, 'A l’origen', o.quality), r = side(m, home ? 'A l’àlbum' : 'Una altra còpia a l’origen', -o.quality), c = h('div', { className: 'choices', role: 'group', 'aria-label': 'Què en fem' });
-  const draw = () => { c.replaceChildren(...Object.entries(ACTS).filter(([k]) => (k !== 'swap' || home) && (k !== 'move' || canGo(o))).map(([k, t]) => h('button', { type: 'button', className: 'pick', 'aria-pressed': o.act === k, onclick: () => { pickAct([o], k); draw(); totals(); } }, (k === 'move' ? (o.state === 'version' ? 'Mou-la també a l’àlbum' : t) : t) + (k && k === o.plan ? ' (proposta)' : '')))); };
+  const side = (i, t, q) => { const fate = h('p', { className: 'fate' }), box = h('div', { className: 'item' }, h('span', { className: 'side' }, t), picture(i), fate, metaOf(i, tag(q))); return { box, set(kind, text) { box.className = 'item ' + kind; fate.textContent = text; } }; };
+  const l = side(o, 'A l’origen', o.quality), r = side(m, home ? 'A l’àlbum' : 'Una altra còpia a l’origen', -o.quality), c = h('div', { className: 'choices', role: 'group', 'aria-label': 'Quina et vols quedar?' });
+  const names = { swap: 'Queda’t la de l’origen', aside: home ? 'Queda’t la de l’àlbum' : 'Queda’t l’altra còpia', move: home ? 'Queda’t totes dues' : 'Mou la de l’esquerra a l’àlbum', '': 'No facis res' };
+  const BINNED = 'Anirà a “To delete”', STAYS = 'Es queda on és', dir = i => 'Anirà a l’àlbum: ' + showDir(goesTo(i));
+  const draw = () => {
+    const a = o.act;
+    if (a === 'aside') l.set('out', BINNED); else if (a === 'swap') l.set('in', 'Anirà a l’àlbum, al lloc de l’altra'); else if (a === 'move') l.set('in', dir(o)); else l.set('', STAYS);
+    if (a === 'swap') r.set('out', BINNED); else if (home) r.set(a ? 'in' : '', a ? 'Es queda a l’àlbum' : STAYS); else if (m.act === 'aside') r.set('out', BINNED); else if (m.act === 'move' && canGo(m)) r.set('in', dir(m)); else r.set(a ? 'in' : '', STAYS);
+    c.replaceChildren(h('b', {}, 'Quina et vols quedar?'), ...['swap', 'aside', 'move', ''].filter(k => (k !== 'swap' || home) && (k !== 'move' || canGo(o))).map(k => h('button', { type: 'button', className: 'pick', 'aria-pressed': a === k, onclick: () => { pickAct([o], k); draw(); totals(); } }, (a === k ? '✓ ' : '') + names[k] + (k && k === o.plan ? ' (proposta)' : ''))));
+  };
   draw();
-  el.append(l, r, ...(o.state === 'version' && !o.quality ? [h('p', { className: 'soft', style: 'grid-column:1/-1;margin:0' }, 'No queda clar quina és millor: tenen la mateixa resolució i un pes semblant, o són de formats diferents.')] : []), c); return el;
+  el.append(l.box, r.box, ...(o.state === 'version' && !o.quality ? [h('p', { className: 'soft', style: 'grid-column:1/-1;margin:0' }, 'No queda clar quina és millor: tenen la mateixa resolució i un pes semblant, o són de formats diferents.')] : []), c); return el;
 }
 const goesTo = o => { const d = monthDir(bookOf(o), o.date.y, o.date.m).path; return [...(MODE === 'sort' ? [o.root.name] : LIMIT.y ? [ROOTS.album.name] : []), ...d, ...(o.sub ? [o.sub] : [])]; };
 function patternBar() {
@@ -562,7 +569,7 @@ function subBox() {
 }
 const chosen = () => ORIGIN.filter(o => o.act && !o.seen && inPart(o, scope));
 function totals() {
-  const c = chosen(), n = k => c.filter(o => o.act === k).length, parts = [n('move') && `${num(n('move'))} per ${MODE === 'sort' ? 'ordenar' : 'moure a l’àlbum'}`, n('swap') && `${num(n('swap'))} per substituir`, n('aside') && `${num(n('aside'))} per apartar`].filter(Boolean);
+  const c = chosen(), n = k => c.filter(o => o.act === k).length, parts = [n('move') && `${num(n('move'))} per ${MODE === 'sort' ? 'ordenar' : 'moure a l’àlbum'}`, n('swap') && `${num(n('swap'))} per substituir`, n('aside') && `${num(n('aside'))} cap a “To delete”`].filter(Boolean);
   $('#sum').textContent = parts.length ? parts.join(', ') : 'Encara no hi ha res marcat'; $('#golist').disabled = !c.length;
 }
 const redraw = () => { const y = scrollY; render(); scrollTo(0, y); };
@@ -595,14 +602,14 @@ function render() {
     els.push(patternBar()); const by = new Map(); for (const o of list) { const k = o.root.id + ':' + o.dir; by.set(k, [...(by.get(k) || []), o]); }
     groups = [...by].map(([k, l]) => () => section('u' + k, showDir([l[0].root.name, ...l[0].dirs]), [fotos(l.length)], l, 'move', true));
   }
-  if (tab === 'same') { bulk(['Aparta-les totes', () => pickAct(list, 'aside'), true], ['No apartis res', () => pickAct(list, '')]); const n = page * PAGE * 2; els.push(h('ul', { className: 'group' }, ...list.slice(0, n).map(i => card(i, 'aside', totals)))); more(list.length - n); }
+  if (tab === 'same') { bulk(['Porta-les totes a “To delete”', () => pickAct(list, 'aside'), true], ['Deixa-les totes on són', () => pickAct(list, '')]); const n = page * PAGE * 2; els.push(h('ul', { className: 'group' }, ...list.slice(0, n).map(i => card(i, 'aside', totals)))); more(list.length - n); }
   if (tab === 'version') {
     list.sort((a, b) => (b.plan === 'swap') - (a.plan === 'swap') || !b.plan - !a.plan);
     const sw = list.filter(o => o.plan === 'swap'), as = list.filter(o => o.plan === 'aside');
-    els.push(h('p', { className: 'blurb' }, `A l’origen n’hi ha ${num(sw.length)} de millors que les de l’àlbum i ${num(as.length)} que es poden apartar. En substituir-ne una, la de l’àlbum va a “To delete”.`));
-    bulk(['Accepta totes les propostes', () => list.forEach(o => pickAct([o], o.plan)), true], sw.length && ['Només substitueix les pitjors', () => { pickAct(list, ''); pickAct(sw, 'swap'); }], ['Treu la selecció', () => pickAct(list, '')]);
+    els.push(h('p', { className: 'blurb' }, `A l’origen n’hi ha ${num(sw.length)} de millors que les de l’àlbum i ${num(as.length)} de pitjors o repetides.`));
+    bulk(['Accepta totes les propostes', () => list.forEach(o => pickAct([o], o.plan)), true], sw.length && ['Només les que milloren l’àlbum', () => { pickAct(list, ''); pickAct(sw, 'swap'); }], ['Treu la selecció', () => pickAct(list, '')]);
   }
-  if (tab === 'similar') bulk(['Mou-les totes a l’àlbum', () => pickAct(list, 'move')], ['Aparta-les totes', () => pickAct(list, 'aside')], ['Treu la selecció', () => pickAct(list, '')]);
+  if (tab === 'similar') bulk(['Queda-te-les totes', () => pickAct(list, 'move')], ['Queda’t només les de l’àlbum', () => pickAct(list, 'aside')], ['Treu la selecció', () => pickAct(list, '')]);
   if (tab === 'version' || tab === 'similar') { const n = page * PAGE; els.push(...list.slice(0, n).map(pairEl)); more(list.length - n); }
   if (groups.length) { const n = page * PAGE; els.push(...groups.slice(0, n).map(g => g())); more(groups.length - n, 'carpetes'); }
   function more(left, what = '') { if (left > 0) els.push(h('p', {}, h('button', { type: 'button', className: 'btn', onclick: () => { page++; redraw(); } }, `Mostra’n més (en queden ${num(left)}${what && ' ' + what})`))); }
@@ -631,8 +638,8 @@ function goView() {
     li(mv.length, h('b', {}, fotos(mv.length)), MODE === 'sort' ? ` s’ordenaran per any i mes, sense sortir de la seva carpeta d’origen (${fmt(bytesOf(mv))}). Les carpetes que quedin buides es treuen.` : ` ${vb(mv.length, 'anirà', 'aniran')} a “${ROOTS.album.name}”, a ${plural(new Set(mv.map(o => o.files[0].path.slice(0, -1).join('/'))).size, 'carpeta', 'carpetes')} de mes (${fmt(bytesOf(mv))}).`),
     li(fresh.length, `${vb(fresh.length, 'Es crearà', 'Es crearan')} ${plural(fresh.length, 'carpeta', 'carpetes')}: ${fresh.slice(0, 12).join('; ')}${fresh.length > 12 ? '…' : ''}.`),
     li(sw.length, h('b', {}, fotos(sw.length)), vb(sw.length, ' substituirà', ' substituiran') + ' una versió pitjor de l’àlbum. La que hi havia va a “To delete”.'),
-    li(as.length, h('b', {}, fotos(as.length)), ` ${vb(as.length, 's’apartarà', 's’apartaran')} a la carpeta “${BIN}”, dins de cada carpeta d’origen (${fmt(bytesOf(as))}).`),
-    li(lost, h('span', { className: 'warn' }, `De ${fotos(lost)} no en quedarà cap còpia fora de “To delete”, perquè les has apartades totes.`)),
+    li(as.length, h('b', {}, fotos(as.length)), ` ${vb(as.length, 'anirà', 'aniran')} a la carpeta “${BIN}”, dins de cada carpeta d’origen (${fmt(bytesOf(as))}).`),
+    li(lost, h('span', { className: 'warn' }, `De ${fotos(lost)} no en quedarà cap còpia fora de “To delete”, perquè hi has enviat totes les còpies.`)),
   ].filter(Boolean);
   const now = h('button', { type: 'button', className: 'btn main', onclick: () => runMoves(ops) }, 'Mou-ho ara'), term = h('button', { type: 'button', className: direct ? 'btn' : 'btn main', onclick: () => useTerminal(ops) }, 'Mou-ho amb el Terminal');
   const csv = h('button', { type: 'button', className: 'btn quiet', onclick: () => {
@@ -749,7 +756,7 @@ function finish(n, failed, stop, log, made, undone) {
     stop && h('p', { className: 'warn' }, stop),
     n.move ? h('p', {}, MODE === 'sort' ? `${fotos(n.move)} ${vb(n.move, 'ordenat', 'ordenats')} per any i mes.` : `${MODE === 'folders' ? plural(n.move, 'fitxer') : fotos(n.move)} ${vb(n.move, 'mogut', 'moguts')} a “${ROOTS.album.name}”.`) : null,
     n.swap ? h('p', {}, `${fotos(n.swap)} ${vb(n.swap, 'ha', 'han')} substituït una versió pitjor.`) : null,
-    n.aside ? h('p', {}, `${fotos(n.aside)} ${vb(n.aside, 'apartat', 'apartats')}.`) : null,
+    n.aside ? h('p', {}, `${fotos(n.aside)} ${vb(n.aside, 'portat', 'portats')} a “To delete”.`) : null,
     binned.length ? h('div', { className: 'result' }, h('p', {}, `Mira la carpeta “${BIN}” dins de ${binned.map(b => '“' + b + '”').join(', ')}. Quan ho tinguis clar, llença-la a la Paperera i buida-la amb el disc connectat. L’espai no s’allibera fins llavors.`)) : null,
     failed.length ? h('details', { open: failed.length < 6 }, h('summary', {}, `${plural(failed.length, 'fitxer')} sense moure`), h('ul', {}, ...failed.slice(0, 200).map(f => h('li', {}, f)))) : null,
     h('div', { className: 'bulk' }, undone || MODE === 'folders' ? null : h('button', { type: 'button', className: 'btn main', onclick: () => enter(scope) }, 'Continua la revisió'), !undone && MODE === 'sort' && !$('#go-folders').disabled ? h('button', { type: 'button', className: 'btn', onclick: () => run('folders') }, 'Passa mesos sencers a l’àlbum') : null, h('button', { type: 'button', className: undone || MODE === 'folders' ? 'btn main' : 'btn quiet', onclick: () => run(MODE) }, MODE === 'folders' ? 'Torna a la llista de carpetes' : 'Torna a analitzar'), log.length ? undo : null, h('button', { type: 'button', className: 'btn quiet', onclick: () => { show('start'); } }, 'Canvia les carpetes')),
