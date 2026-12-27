@@ -14,6 +14,15 @@ Compara carpetes amb fotos i vídeos amb un àlbum general, troba què hi falta 
    - **Semblants**: fotos diferents fetes amb menys de dos minuts de diferència d’una de l’àlbum.
 4. A **Revisa i mou**, comprova el resum i prem **Mou-ho ara**. Ho pots desfer mentre no tanquis la pàgina.
 
+### A poc a poc
+
+- A **Part** tries què revises: un any, un mes o una carpeta d’origen. Les pestanyes i **Mou-ho ara** només afecten aquella part.
+- **Dona-les per revisades** amaga les que has decidit deixar on són.
+- Les decisions i l’anàlisi queden desades al navegador. Un altre dia, obre la mateixa adreça amb el mateix navegador i prem **Continua on ho vas deixar**.
+- Quan ja s’ha mirat l’àlbum, pots començar amb **Revisa el que ja s’ha mirat** i continuar l’anàlisi més endavant.
+
+Si esborres les dades del navegador es perden les decisions pendents, però no cap foto ni cap moviment fet.
+
 Les repetides van a una carpeta “To delete” amb la data, dins de cada carpeta triada. Mira-la abans de llençar-la.
 
 La data surt de la foto, del `.json` de Google Takeout, del nom del fitxer o de la carpeta on és, per aquest ordre. No es toquen les biblioteques d’aplicacions, com la de Fotos d’Apple. De les fotos RAW i TIFF només es troben les còpies idèntiques.

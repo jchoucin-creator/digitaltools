@@ -64,7 +64,7 @@ dialog{border:0;border-radius:10px;background:var(--card);color:var(--ink);max-w
   <h1>Ordena les fotos del disc dur dins d’un sol àlbum</h1>
   <p>Compara les carpetes d’origen amb l’àlbum general, troba què hi falta i què hi és repetit, i ho posa a la carpeta de l’any i el mes que toca.</p>
   <p id="error" role="alert" hidden></p>
-  <p id="again-row" hidden><button class="btn" id="reuse" type="button"></button></p>
+  <div id="again-row" class="step" hidden><button class="btn main" id="reuse" type="button"></button><p class="soft" id="again-what"></p></div>
   <div class="step"><h2>1. Àlbum general (destí)</h2><p class="soft">La carpeta on vols tenir totes les fotos, amb les seves carpetes d’any i mes.</p>
     <ul class="folders" id="album-list"></ul><button class="btn main" id="pick-album" type="button">Tria l’àlbum</button></div>
   <div class="step"><h2>2. Carpetes d’origen</h2><p class="soft">Les carpetes amb fotos per ordenar. En pots afegir tantes com vulguis.</p>
@@ -77,11 +77,11 @@ dialog{border:0;border-radius:10px;background:var(--card);color:var(--ink);max-w
 <section id="scan" hidden>
   <h1 id="stage" aria-live="polite">Començant</h1><progress id="bar" max="1"></progress><p id="detail" class="soft"></p>
   <p class="soft" id="scanhint"></p>
-  <button class="btn" id="cancel" type="button">Atura</button>
+  <div class="bulk"><button class="btn main" id="enough" type="button" hidden>Revisa el que ja s’ha mirat</button><button class="btn" id="cancel" type="button">Atura</button></div>
 </section>
 <section id="review" hidden>
   <header><div><h1>Què hem trobat</h1><p id="scanned"></p></div><button class="btn quiet" id="again" type="button">Canvia les carpetes</button></header>
-  <ul id="notes"></ul><nav id="tabs" aria-label="Grups de fotos"></nav><div id="out"></div>
+  <ul id="notes"></ul><p id="more" hidden><button class="btn" type="button">Continua l’anàlisi</button></p><div id="part" class="step"></div><nav id="tabs" aria-label="Grups de fotos"></nav><div id="out"></div>
   <div id="foot"><div><span id="sum" aria-live="polite"></span><button class="btn main" id="golist" type="button">Revisa i mou</button></div></div>
 </section>
 <section id="done" hidden><h1 id="done-title"></h1><div id="done-body"></div></section>
