@@ -5,7 +5,7 @@ Compara carpetes amb fotos i vídeos amb un àlbum general, troba què hi falta 
 ## Com es fa servir
 
 1. Obre `index.html` amb Chrome o Edge en un ordinador.
-2. Tria l’àlbum general (destí) i una o més carpetes d’origen, i prem **Analitza les fotos**.
+2. Tria l’àlbum general (destí) i una o més carpetes d’origen, i prem **Compara amb l’àlbum**. Si l’àlbum triat és la carpeta d’un any (com “2013”) o d’un mes, només es busquen fotos d’aquelles dates.
 3. Repassa les pestanyes:
    - **No són a l’àlbum**: aniran a la seva carpeta de mes. Si no existeix, es crea amb el mateix estil de noms que ja té l’àlbum.
    - **Cal revisar el mes**: sense data fiable, o imatges molt petites. El mes el tries tu.
@@ -13,6 +13,11 @@ Compara carpetes amb fotos i vídeos amb un àlbum general, troba què hi falta 
    - **Mateixa foto, altra versió**: proposa quedar-se la de més resolució i, si és igual, la que pesa més.
    - **Semblants**: fotos diferents fetes amb menys de dos minuts de diferència d’una de l’àlbum.
 4. A **Revisa i mou**, comprova el resum i prem **Mou-ho ara**. Ho pots desfer mentre no tanquis la pàgina.
+
+### Ordenar l’origen i passar mesos sencers
+
+- **Ordena les carpetes d’origen** posa les fotos en carpetes d’any i mes dins de la mateixa carpeta d’origen. Treu les carpetes que queden buides.
+- **Passa mesos sencers a l’àlbum** mou les carpetes de mes que l’àlbum no té, amb tot el que hi ha a dins. Les que ja hi són es comparen foto a foto.
 
 ### A poc a poc
 

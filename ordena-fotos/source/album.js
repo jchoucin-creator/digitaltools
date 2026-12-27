@@ -82,7 +82,30 @@ function fill(tpl, p, y, m) {
   return tpl.replace(/\{(\w+)\}/g, (_, k) => k === 'Y' ? y : k === 'MM' ? two(m) : k === 'M' ? m : k === 'N' ? word('full') : word('abbr'));
 }
 // The folder for a month: the album's own if it is there, otherwise a new one named the same way. Returns {path, isNew}.
-function monthDir(album, y, m) {
+function monthDir(book, y, m) {
+  if (book.month) return y === book.month.y && m === book.month.m ? { path: [], isNew: false } : null; // the chosen folder is that month
+  if (book.strict && book.base && y !== +book.base) return null; // the chosen folder is one year, and this is another
+  const d = findMonth(book, y, m); return { ...d, path: realPath(book, d.path) };
+}
+// The folders of one place. `at` says that the chosen folder is itself a year, or a month, as {y, m}. Inside a year folder the
+// names are read as if the year were a folder above them, which realPath takes off again.
+const realPath = (book, p) => book.base && p[0] === book.base ? p.slice(1) : p;
+function makeBook(root, dirs, at, strict) {
+  const b = { root, dirs, strict, base: at && at.y && !at.m ? String(at.y) : '', month: at && at.y && at.m ? at : null, names: new Map() };
+  const p = relearn(b); if (b.base) { p.prefix = []; p.yearTpl = '{Y}'; }
+  b.learned = b.pattern = p; return b;
+}
+function relearn(b) {
+  const l = learnPattern(b.base ? [[b.base], ...b.dirs.map(d => [b.base, ...d])] : b.dirs);
+  b.recs = l.recs; b.years = l.years; b.memo = null; return l.pattern;
+}
+// What a folder's own name says: {y, m} for "2013-07", {y: 2013, m: 0} for "2013", {y: 0, m: 7} for "07 Juliol", or null.
+function folderDate(name) { const at = parseDir(name); return at.extra || !at.tpl || (!at.year && !at.month) || at.year > new Date().getFullYear() ? null : { y: at.year, m: at.month }; }
+function folderYear(dirs) { for (let i = dirs.length - 1; i >= 0; i--) { const y = parseDir(dirs[i]).year; if (y >= 1900 && y <= new Date().getFullYear()) return y; } return 0; }
+// A folder name worth keeping when its photos are filed by month, such as "Viatge a Roma". Null for "DCIM", "100APPLE" or "2013".
+const DULL = /^(dcim|c[aà]mera|cámara|camera roll|rodet|\d+[a-z_]{0,6}\d*|img[ _-]?\d*|images?|imatges|im[aá]genes|fotos?|photos?|pictures|v[ií]deos?|whatsapp.*|takeout|google .*|(photos from|fotos de|fotos del|fotos des de) \d+|screenshots?|captures.*|nova carpeta.*|nueva carpeta.*|carpeta sense t.*|untitled.*|new folder.*|sent|private|to delete .*)$/i;
+function eventName(dirs) { for (let i = dirs.length - 1; i >= 0; i--) { const n = nfc(dirs[i]).trim(), at = parseDir(n); if (!DULL.test(n) && !(at.tpl && !at.extra && (at.year || at.month)) && /\p{L}{3}/u.test(n)) return dirs[i]; } return ''; }
+function findMonth(album, y, m) {
   const p = album.pattern, same = (a, b) => a.length === b.length && a.every((x, i) => plain(x) === plain(b[i]));
   const k = [p.prefix.join('/'), p.yearTpl, p.monthTpl, y, m].join('\0'); album.memo ||= new Map();
   if (album.memo.has(k)) return album.memo.get(k);
@@ -124,8 +147,9 @@ function dateItem(i, { own, sidecar, disk }) {
   if (own) return from(own, 'meta', true);
   if (sidecar) return from(sidecar, 'takeout', true);
   const n = nameDate(i.name); if (n) return from(n, 'name', true);
-  const f = folderMonth(i.dirs); if (f) return { ...f, t: 0, by: 'folder', sure: true };
-  return disk ? from(disk, 'disk', false) : null;
+  const f = folderMonth([i.root.name, ...i.dirs]); if (f) return { ...f, t: 0, by: 'folder', sure: true };
+  const y = folderYear([i.root.name, ...i.dirs]), d = disk ? from(disk, 'disk', false) : null;
+  i.guess = y || d?.y || 0; return y && d && d.y !== y ? null : d; // a file date from another year than the folder says nothing about the month
 }
 
 // ---------- Matching origin against album ----------
@@ -209,7 +233,7 @@ function planMoves(origin, album, albumNames, bin) {
     if (o.act !== 'move' && o.act !== 'swap') continue;
     let dir, isNew = false;
     const swap = o.act === 'swap' && !done.has(o.match) ? o.match : null;
-    if (swap) { done.add(swap); dir = swap.dirs; } else { if (!o.date) continue; const d = monthDir(album, o.date.y, o.date.m); dir = d.path; isNew = d.isNew; }
+    if (swap) { done.add(swap); dir = swap.dirs; } else { if (!o.date) continue; const d = monthDir(album, o.date.y, o.date.m); if (!d) continue; dir = o.sub ? [...d.path, o.sub] : d.path; isNew = d.isNew; }
     // Files of one shot (HEIC + MOV, RAW + JPG) get the same number, so they stay a pair.
     const taken = names(dir), stem = stemOf(o.name), sk = [o.root.id, key(o.dirs), plain(stem), key(dir)].join('\0');
     const free = n => o.files.every(f => !taken.has(plain(numbered(f.name, stem, n))));

@@ -46,7 +46,7 @@ li.note{color:var(--soft)}.meta span.plan{color:var(--ink);font-weight:600}
 dialog{border:0;border-radius:10px;background:var(--card);color:var(--ink);max-width:94vw;max-height:94vh;padding:14px}dialog::backdrop{background:rgb(0 0 0/.7)}
 .vh{display:flex;justify-content:space-between;gap:16px;align-items:center;margin-bottom:10px;overflow-wrap:anywhere}#viewer-body img,#viewer-body video{display:block;max-width:90vw;max-height:78vh}
 @media (max-width:560px){main{padding-top:24px}ul.group{grid-template-columns:1fr 1fr}.todo li{flex-wrap:wrap}}
-.step{background:var(--card);border-radius:10px;padding:18px 20px;margin:14px 0}.step h2{margin:0 0 .25rem}
+.todo3{border-top:1px solid var(--line);padding:12px 0 4px}.todo3 p{margin:.35rem 0}.sumlist label{cursor:pointer}.step{background:var(--card);border-radius:10px;padding:18px 20px;margin:14px 0}.step h2{margin:0 0 .25rem}
 .folders{list-style:none;padding:0;margin:10px 0}.folders li{display:flex;justify-content:space-between;align-items:center;gap:12px;border-top:1px solid var(--line);padding:8px 0;margin:0}
 .link{border:0;background:none;color:var(--go);padding:0;cursor:pointer;text-decoration:underline;text-align:left}
 .month{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:26px 0 10px}.month h2{margin:0;overflow-wrap:anywhere}.tag{font-size:.8rem;border:1px solid var(--line);border-radius:99px;padding:.1rem .6rem;color:var(--soft)}.month .btn{padding:.25rem .7rem;font-size:.9rem}
@@ -65,12 +65,15 @@ dialog{border:0;border-radius:10px;background:var(--card);color:var(--ink);max-w
   <p>Compara les carpetes d’origen amb l’àlbum general, troba què hi falta i què hi és repetit, i ho posa a la carpeta de l’any i el mes que toca.</p>
   <p id="error" role="alert" hidden></p>
   <div id="again-row" class="step" hidden><button class="btn main" id="reuse" type="button"></button><p class="soft" id="again-what"></p></div>
-  <div class="step"><h2>1. Àlbum general (destí)</h2><p class="soft">La carpeta on vols tenir totes les fotos, amb les seves carpetes d’any i mes.</p>
-    <ul class="folders" id="album-list"></ul><button class="btn main" id="pick-album" type="button">Tria l’àlbum</button></div>
+  <div class="step"><h2>1. Àlbum general (destí)</h2><p class="soft">La carpeta on vols tenir totes les fotos, amb les seves carpetes d’any i mes. Si tries la carpeta d’un sol any, com “2013”, només es busquen fotos d’aquell any.</p>
+    <ul class="folders" id="album-list"></ul><button class="btn main" id="pick-album" type="button">Tria l’àlbum</button><div id="only" class="line" hidden></div></div>
   <div class="step"><h2>2. Carpetes d’origen</h2><p class="soft">Les carpetes amb fotos per ordenar. En pots afegir tantes com vulguis.</p>
     <ul class="folders" id="origin-list"></ul><button class="btn" id="pick-origin" type="button">Afegeix una carpeta</button>
     <p><button class="link" id="pick-plain" type="button">El navegador no em deixa triar l’Escriptori, Documents o Baixades</button></p></div>
-  <button class="btn main" id="go" type="button" disabled>Analitza les fotos</button>
+  <div class="step"><h2>3. Què vols fer?</h2>
+    <div class="todo3"><button class="btn main" id="go" type="button" disabled>Compara amb l’àlbum</button><p class="soft">Troba què hi falta, què hi és repetit i què hi és en pitjor qualitat, foto a foto.</p></div>
+    <div class="todo3"><button class="btn" id="go-sort" type="button" disabled>Ordena les carpetes d’origen</button><p class="soft">Posa les fotos en carpetes d’any i mes, sense treure-les de l’origen. No cal triar cap àlbum.</p></div>
+    <div class="todo3"><button class="btn" id="go-folders" type="button" disabled>Passa mesos sencers a l’àlbum</button><p class="soft">Mou les carpetes de mes de l’origen que l’àlbum encara no té.</p></div></div>
   <p class="soft">Les fotos no surten d’aquest ordinador: aquesta pàgina no té accés a la xarxa. L’anàlisi no toca res. Només es mouen fitxers quan ho demanes al final, i no se n’esborra mai cap.</p>
   <input type="file" id="dir" webkitdirectory hidden>
 </section>
@@ -81,9 +84,10 @@ dialog{border:0;border-radius:10px;background:var(--card);color:var(--ink);max-w
 </section>
 <section id="review" hidden>
   <header><div><h1>Què hem trobat</h1><p id="scanned"></p></div><button class="btn quiet" id="again" type="button">Canvia les carpetes</button></header>
-  <ul id="notes"></ul><p id="more" hidden><button class="btn" type="button">Continua l’anàlisi</button></p><div id="part" class="step"></div><nav id="tabs" aria-label="Grups de fotos"></nav><div id="out"></div>
+  <ul id="notes"></ul><p id="more" hidden><button class="btn" type="button">Continua l’anàlisi</button></p><p id="others" hidden><button class="btn quiet" type="button"></button></p><div id="part" class="step"></div><nav id="tabs" aria-label="Grups de fotos"></nav><div id="out"></div>
   <div id="foot"><div><span id="sum" aria-live="polite"></span><button class="btn main" id="golist" type="button">Revisa i mou</button></div></div>
 </section>
+<section id="folders" hidden><h1>Carpetes de mes de l’origen</h1><div id="folders-body"></div></section>
 <section id="done" hidden><h1 id="done-title"></h1><div id="done-body"></div></section>
 </main>
 <div id="toast" role="status" hidden></div>
